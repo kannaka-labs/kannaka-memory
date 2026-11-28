@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.17.5] — 2026-11-28
+
+One fix: `swarm join` keeps sending its phase beacon while it runs an assess or a snapshot (#1198).
+
+### `swarm join` keeps the phase beacon going during assess and snapshot (#1198)
+
+The join service is single-threaded: its heartbeat, its periodic assess and its snapshot share one loop. On the production host (one core, 191 MB store) an assess took 4 to 9 minutes, and the node sent no `QUEEN.phase` beacon for that long. Measured there over six hours on 2026-11-28: 32 gaps longer than two minutes between beacons, two longer than ten. Peers prune after five minutes, so the node was seen as gone several times an hour while it was working.
+
+- New `keepalive::while_busy` runs the slow step on the calling thread and calls a beacon from a helper thread at the heartbeat interval until the step returns.
+- The startup assess, the periodic assess and the snapshot now run inside it. The beacon re-sends the last phase the service published and logs `[nats] keepalive phase=… (busy)`.
+
+Checked by four unit tests of `while_busy`. Not yet checked against a live broker with a slow assess. Known limit: the re-sent beacon carries the phase as of the last tick, and consciousness metrics are still published only when an assess finishes.
+
 ## [0.17.4] — 2026-11-22
 
 Two fixes: `swarm join` held the one-shot lock for its whole tick (#1193, a defect in 0.17.2), and six more one-shot commands that save the store now queue on that lock (#1191).
