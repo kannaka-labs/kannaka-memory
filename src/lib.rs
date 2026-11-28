@@ -29,6 +29,8 @@ pub mod facet;
 pub mod consolidation;
 pub mod kannaktopus;
 pub mod rhythm;
+/// Keeps a beacon going from a helper thread while the caller is busy.
+pub mod keepalive;
 pub mod encoding;
 /// Which text encoder a store uses: ids, stamp equivalence, selection order.
 pub mod encoder_select;

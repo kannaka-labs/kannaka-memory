@@ -1952,6 +1952,10 @@ fn swarm_publish_heartbeat(
     if let Err(e) = transport.publish_phase(&phase) {
         eprintln!("[nats] Warning: {label} phase publish failed: {e}");
     }
+    // Kept so the beacon can be re-sent while this thread is busy (keep_beacon_during).
+    if let Ok(mut last) = LAST_PHASE.lock() {
+        *last = Some(phase.clone());
+    }
     // #835: `ask` was advertised unconditionally, but the KANNAKA.ask.*
     // responder lives in `swarm serve`, not in this join heartbeat -- a
     // join-only node advertised a capability nothing answered, and peers
@@ -2012,6 +2016,37 @@ fn swarm_publish_heartbeat(
         eprintln!("[nats] Warning: {label} flush failed: {e}");
     }
     phase.phase
+}
+
+/// The last phase beacon this process published.
+#[cfg(feature = "nats")]
+static LAST_PHASE: std::sync::Mutex<Option<kannaka_memory::queen::AgentPhase>> =
+    std::sync::Mutex::new(None);
+
+/// Run one slow step of the join loop (an assess, a snapshot) while the last
+/// phase beacon keeps going out every `secs`. The loop is single-threaded and
+/// an assess takes minutes on a one-core host; without this the node sent
+/// nothing for that long and peers pruned it while it was healthy
+/// (keepalive.rs has the measurements).
+#[cfg(feature = "nats")]
+fn keep_beacon_during<T>(
+    transport: &kannaka_memory::nats::SwarmTransport,
+    secs: u64,
+    work: impl FnOnce() -> T,
+) -> T {
+    kannaka_memory::keepalive::while_busy(
+        std::time::Duration::from_secs(secs.max(1)),
+        || {
+            let last = LAST_PHASE.lock().ok().and_then(|g| g.clone());
+            if let Some(phase) = last {
+                match transport.publish_phase(&phase) {
+                    Ok(()) => println!("[nats] keepalive phase={:.3} (busy)", phase.phase),
+                    Err(e) => eprintln!("[nats] Warning: keepalive phase publish failed: {e}"),
+                }
+            }
+        },
+        work,
+    )
 }
 
 /// Try connecting to NATS, returning None on failure (with warning printed).
@@ -6199,7 +6234,8 @@ fn main() {
                     // CACHED metrics (cheap) every heartbeat, with a fresh
                     // assess every CONSCIOUSNESS_REFRESH_TICKS to keep the
                     // canonical Φ from drifting.
-                    let initial_assess = sys.assess();
+                    let initial_assess =
+                        keep_beacon_during(&transport, heartbeat_secs, || sys.assess());
                     sys.publish_consciousness_to_nats(&initial_assess);
                     const CONSCIOUSNESS_REFRESH_TICKS: u64 = 10;
 
@@ -6364,12 +6400,14 @@ fn main() {
                         }
                         close_join_write_window(tick_window, &mut disk_stamp, &dir, &cfg);
                         if snapshot_due {
-                            if let Err(e) = handlers_substrate::capture_and_publish_snapshot(
-                                &transport,
-                                &my_agent_id,
-                                &mut sys,
-                                Some(24),
-                            ) {
+                            if let Err(e) = keep_beacon_during(&transport, heartbeat_secs, || {
+                                handlers_substrate::capture_and_publish_snapshot(
+                                    &transport,
+                                    &my_agent_id,
+                                    &mut sys,
+                                    Some(24),
+                                )
+                            }) {
                                 eprintln!(
                                     "[snapshot] WARNING: {e} — local snapshot may still have landed before the failing step"
                                 );
@@ -6420,7 +6458,8 @@ fn main() {
                         // on every other tick keeps the freshness window
                         // tight without burning CPU.
                         if tick % CONSCIOUSNESS_REFRESH_TICKS == 0 {
-                            let state = sys.assess();
+                            let state =
+                                keep_beacon_during(&transport, heartbeat_secs, || sys.assess());
                             sys.publish_consciousness_to_nats(&state);
                         }
 
