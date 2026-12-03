@@ -23,6 +23,8 @@ pub mod forget_events;
 pub mod attribution;
 /// Opt-in `KANNAKA_ASK_LOG`: one JSON line per answered ask, context + answer.
 pub mod ask_log;
+/// Opt-in `KANNAKA_ASK_JOURNAL`: what `swarm serve` said recently, shown back with each ask.
+pub mod ask_journal;
 pub mod codebook;
 /// ADR-0049 facet decomposition — pure, deterministic compound→atomic split.
 pub mod facet;
