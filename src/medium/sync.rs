@@ -46,13 +46,13 @@ impl Medium {
         let threshold = 0.5; // Minimum dot product for phase coherence
 
         for i in 0..self.wavefront_count() {
-            let self_wavefront = self.store.wavefronts.row(i);
+            let self_wavefront = self.store.wavefronts().row(i);
             let mut best_match_idx = None;
             let mut best_coherence = threshold;
 
             // Find most phase-coherent wavefront in other medium
             for j in 0..other.wavefront_count() {
-                let other_wavefront = other.store.wavefronts.row(j);
+                let other_wavefront = other.store.wavefronts().row(j);
 
                 // Compute dot product similarity
                 let dot_product: f32 = self_wavefront

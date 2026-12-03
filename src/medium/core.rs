@@ -205,7 +205,7 @@ impl Medium {
 
         // Compute dot products between new vector and all existing wavefronts
         for i in 0..self.wavefront_count() {
-            let existing_vector = self.store.wavefronts.row(i);
+            let existing_vector = self.store.wavefronts().row(i);
 
             let dot_product: f32 = existing_vector
                 .iter()
@@ -373,7 +373,7 @@ impl Medium {
 
         for &i in cand_slice {
             if i >= safe_count { continue; } // guard against stale beam indices / section desync
-            let wavefront = self.store.wavefronts.row(i);
+            let wavefront = self.store.wavefronts().row(i);
 
             // Dot product (similarity)
             let similarity: f32 = wavefront
@@ -444,7 +444,7 @@ impl Medium {
         let initial_results: Vec<Resonance> = resonances
             .into_iter()
             .map(|(i, mut r)| {
-                let wf_vec: Vec<f32> = self.store.wavefronts.row(i).to_vec();
+                let wf_vec: Vec<f32> = self.store.wavefronts().row(i).to_vec();
                 let wf_xi = compute_xi_signature(&wf_vec);
                 let boosted_sim = if super::hemisphere::recall_xi_boost_enabled() {
                     xi_diversity_boost(r.similarity, &query_xi, &wf_xi)
@@ -544,13 +544,25 @@ impl Medium {
 
     /// Internal expansion — `allowed` gates which indices may be admitted as
     /// neighbors. `None` = no gate = original behavior.
-    fn expand_with_coherence_filtered(
+    pub(super) fn expand_with_coherence_filtered(
         &self,
         initial_results: &[Resonance],
         max_total: usize,
         allowed: Option<&std::collections::HashSet<usize>>,
     ) -> Vec<Resonance> {
-        let coherence_matrix = self.coherence_matrix();
+        // Only `initial_results.len()` rows of the coherence matrix are ever
+        // read here, so do not materialize all N² cells of it: take the
+        // (memoized) Gram and compute each needed cell with `coherence_entry`,
+        // the same function `coherence_matrix()` fills its cells with — the
+        // values are bit-identical. With nothing to expand from, no cell is
+        // read and the Gram is not needed at all.
+        let coherence_inputs = if initial_results.is_empty() {
+            None
+        } else {
+            let gram = self.gram_matrix();
+            let (cos_p, sin_p) = self.phase_trig();
+            Some((gram, cos_p, sin_p))
+        };
         let coherence_threshold = 0.3;
         let mut expanded_results = initial_results.to_vec();
         let mut added_ids = std::collections::HashSet::new();
@@ -571,7 +583,11 @@ impl Medium {
                         if !set.contains(&i) { continue; }
                     }
 
-                    let coherence = coherence_matrix[[result_idx, i]].abs();
+                    let Some((gram, cos_p, sin_p)) = coherence_inputs.as_ref() else { break };
+                    let coherence = super::dynamics::coherence_entry(
+                        gram, cos_p, sin_p, result_idx, i,
+                    )
+                    .abs();
                     if coherence > coherence_threshold {
                         let expansion_strength = coherence * self.store.energy[i];
                         neighbor_candidates.push((i, expansion_strength, coherence));
@@ -615,7 +631,7 @@ impl Medium {
     // unfiltered expansion in new code, just call
     // `expand_with_coherence_filtered(..., None)` instead.
     #[allow(dead_code)]
-    fn expand_with_coherence(&self, initial_results: &[Resonance], max_total: usize) -> Vec<Resonance> {
+    pub(super) fn expand_with_coherence(&self, initial_results: &[Resonance], max_total: usize) -> Vec<Resonance> {
         let coherence_matrix = self.coherence_matrix();
         let coherence_threshold = 0.3;
         let mut expanded_results = initial_results.to_vec();
@@ -697,8 +713,8 @@ impl Medium {
         }
 
         // 1. Create associative wavefront by combining the two patterns
-        let vec_a = self.store.wavefronts.row(idx_a);
-        let vec_b = self.store.wavefronts.row(idx_b);
+        let vec_a = self.store.wavefronts().row(idx_a);
+        let vec_b = self.store.wavefronts().row(idx_b);
         
         let mut associative_vector = Vec::with_capacity(WAVEFRONT_DIM);
         for (a, b) in vec_a.iter().zip(vec_b.iter()) {

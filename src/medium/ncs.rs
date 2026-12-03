@@ -91,7 +91,7 @@ impl Medium {
             let entry = sums
                 .entry(m)
                 .or_insert_with(|| vec![0.0f32; WAVEFRONT_DIM]);
-            let row = self.store.wavefronts.row(i);
+            let row = self.store.wavefronts().row(i);
             for (j, val) in row.iter().enumerate() {
                 entry[j] += val;
             }
@@ -205,7 +205,7 @@ impl Medium {
         // Project wavefronts onto the Fisher direction
         let project = |indices: &[usize]| -> Vec<f32> {
             indices.iter().map(|&i| {
-                let row = self.store.wavefronts.row(i);
+                let row = self.store.wavefronts().row(i);
                 row.iter().zip(direction.iter()).map(|(a, b)| a * b).sum::<f32>()
             }).collect()
         };
@@ -312,7 +312,7 @@ impl Medium {
             }
 
             // Compute similarity of this wavefront to the current and candidate centroids
-            let wave = self.store.wavefronts.row(i);
+            let wave = self.store.wavefronts().row(i);
             let wave_slice: Vec<f32> = wave.iter().copied().collect();
 
             let sim_to_current = centroid_map

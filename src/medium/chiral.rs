@@ -259,7 +259,7 @@ impl ChiralMedium {
 
         // Migrate all existing wavefronts to right hemisphere
         for i in 0..medium.wavefront_count() {
-            let vector = medium.store.wavefronts.row(i).to_vec();
+            let vector = medium.store.wavefronts().row(i).to_vec();
             let meta = &medium.store.metadata[i];
             let energy = medium.store.energy[i];
 
