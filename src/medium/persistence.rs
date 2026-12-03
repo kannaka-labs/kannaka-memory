@@ -60,7 +60,7 @@ impl Medium {
         // Wavefronts tensor (row-major f32 array) — only active rows
         for i in 0..n as usize {
             for j in 0..WAVEFRONT_DIM {
-                writer.write_all(&self.store.wavefronts[[i, j]].to_le_bytes())?;
+                writer.write_all(&self.store.wavefronts()[[i, j]].to_le_bytes())?;
             }
         }
 
@@ -535,9 +535,7 @@ impl Medium {
         }
 
         Ok(Self {
-            store: super::WavefrontStore {
-                len: n,
-                dims: WAVEFRONT_DIM,
+            store: super::WavefrontStore::from_parts(
                 wavefronts,
                 energy,
                 frequency,
@@ -545,7 +543,9 @@ impl Medium {
                 timestamps,
                 metadata,
                 id_to_index,
-            },
+                n,
+                WAVEFRONT_DIM,
+            ),
             audio_codebook: Codebook::new(AUDIO_FEATURE_DIM, WAVEFRONT_DIM, AUDIO_CODEBOOK_SEED),
             visual_codebook: Codebook::new(
                 VISUAL_FEATURE_DIM,
