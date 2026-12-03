@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use ndarray::{Array1, Array2};
@@ -281,6 +281,11 @@ pub(crate) fn decode_wavefront_metadata(bytes: &[u8]) -> Result<Vec<WavefrontMet
 /// Both v1 and v2 save paths append `blake3(file[0..size-32])` as the final
 /// 32 bytes before the atomic rename. Verifying on load catches data drift
 /// that would otherwise crash deep inside the parser with a confusing error.
+///
+/// A full pass over the file. The flat v1 loader (`Medium::load`) still uses
+/// it; [`ChiralMedium::load`] makes the same check in the pass that parses
+/// the file (see [`VerifiedReader`]), and the two-pass
+/// `ChiralMedium::load_reference` kept for the equivalence tests calls this.
 pub(crate) fn verify_blake3_trailing<P: AsRef<Path>>(path: P) -> Result<(), MediumError> {
     let path = path.as_ref();
     let size = std::fs::metadata(path)?.len();
@@ -309,6 +314,250 @@ pub(crate) fn verify_blake3_trailing<P: AsRef<Path>>(path: P) -> Result<(), Medi
         return Err(MediumError::ChecksumMismatch);
     }
     Ok(())
+}
+
+/// The error `read_exact` returns when the file ends first. Taken from a real
+/// short read so its kind and text are the ones the streaming loader always
+/// reported for a truncated section.
+fn unexpected_eof() -> std::io::Error {
+    let mut one = [0u8; 1];
+    let mut empty: &[u8] = &[];
+    match empty.read_exact(&mut one) {
+        Err(e) => e,
+        Ok(()) => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+    }
+}
+
+/// Bytes read per `read` call while loading. Large enough that blake3 hashes
+/// each chunk with its wide SIMD path and that the f32 conversion below runs
+/// over whole cache-sized blocks; small enough to stay in L2.
+const LOAD_CHUNK_BYTES: usize = 256 * 1024;
+
+/// One sequential pass over a `.hrm` that parses and checks the trailing
+/// digest at the same time.
+///
+/// The loader used to read the file twice: `verify_blake3_trailing` hashed all
+/// of it, then a second open parsed it, one `read_exact` per `f32`. Here every
+/// byte the parser consumes is fed to the hasher on the way past, and
+/// [`Self::finish`] hashes whatever the parser did not reach and compares.
+/// Nothing parsed is handed to the caller until `finish` has answered, so the
+/// rule is unchanged: a file whose digest does not match is rejected as
+/// `ChecksumMismatch`, whatever the parser made of it.
+///
+/// The digest covers `file[0 .. size-32]` and is stored in the last 32 bytes,
+/// exactly as `verify_blake3_trailing` reads it. A file shorter than a header
+/// plus a digest (`size < 40`) is not verified, as before, so its parse error
+/// is the one reported.
+///
+/// The file is opened once and read through one handle, so the bytes hashed
+/// are the bytes parsed even if a writer renames a new file over the path
+/// meanwhile (the two-pass loader could verify one file and parse the next).
+struct VerifiedReader {
+    file: File,
+    /// Length of the file when it was opened.
+    size: u64,
+    /// Bytes consumed so far.
+    pos: u64,
+    /// `Some` while the file is long enough to carry a digest.
+    hasher: Option<blake3::Hasher>,
+    /// The stored digest: file bytes `[size-32, size)`, captured as they pass.
+    tail: [u8; FILE_DIGEST_LEN as usize],
+    /// Reusable read buffer for bulk sections.
+    scratch: Vec<u8>,
+}
+
+impl VerifiedReader {
+    fn open(path: &Path) -> Result<Self, MediumError> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            file,
+            size,
+            pos: 0,
+            hasher: (size >= FILE_DIGEST_LEN + 8).then(blake3::Hasher::new),
+            tail: [0u8; FILE_DIGEST_LEN as usize],
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Bytes of the file not yet consumed.
+    fn remaining(&self) -> u64 {
+        self.size.saturating_sub(self.pos)
+    }
+
+    /// Account for `bytes`, which were just read at file offset `*pos`: hash
+    /// the part that lies in the digested body, keep the part that is the
+    /// stored digest, ignore anything past the length seen at open.
+    fn absorb(
+        hasher: &mut Option<blake3::Hasher>,
+        tail: &mut [u8; FILE_DIGEST_LEN as usize],
+        size: u64,
+        pos: &mut u64,
+        bytes: &[u8],
+    ) {
+        let start = *pos;
+        let end = start + bytes.len() as u64;
+        *pos = end;
+        let Some(hasher) = hasher.as_mut() else {
+            return;
+        };
+        let body_len = size - FILE_DIGEST_LEN;
+        if start < body_len {
+            let take = (body_len - start).min(bytes.len() as u64) as usize;
+            hasher.update(&bytes[..take]);
+        }
+        if end > body_len && start < size {
+            let from = start.max(body_len);
+            let to = end.min(size);
+            let src = &bytes[(from - start) as usize..(to - start) as usize];
+            let at = (from - body_len) as usize;
+            tail[at..at + src.len()].copy_from_slice(src);
+        }
+    }
+
+    /// `read_exact`, with every byte obtained accounted for even when the file
+    /// ends early.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), MediumError> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.file.read(&mut buf[filled..]) {
+                Ok(0) => return Err(MediumError::Io(unexpected_eof())),
+                Ok(n) => {
+                    Self::absorb(
+                        &mut self.hasher,
+                        &mut self.tail,
+                        self.size,
+                        &mut self.pos,
+                        &buf[filled..filled + n],
+                    );
+                    filled += n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(MediumError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8, MediumError> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, MediumError> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// A section of `len` bytes, read straight into its own buffer.
+    ///
+    /// A section longer than what is left of the file cannot be read, so it is
+    /// refused before anything is allocated for it, with the error the short
+    /// read would have produced. (The streaming loader allocated first; the
+    /// result for the caller is the same error.)
+    fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, MediumError> {
+        if len as u64 > self.remaining() {
+            return Err(MediumError::Io(unexpected_eof()));
+        }
+        let mut out = vec![0u8; len];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    /// Read `count * WIDTH` bytes in large chunks and decode each `WIDTH`-byte
+    /// little-endian group with `decode`. The file format is little-endian on
+    /// every host (the writer uses `to_le_bytes`), so this is the same
+    /// `from_le_bytes` the per-value loader applied, over the same bytes in
+    /// the same order — only the number of `read` calls differs.
+    fn read_le_values<T: Copy + Default, const WIDTH: usize>(
+        &mut self,
+        count: usize,
+        decode: impl Fn([u8; WIDTH]) -> T,
+    ) -> Result<Vec<T>, MediumError> {
+        let fits = (count as u64)
+            .checked_mul(WIDTH as u64)
+            .is_some_and(|bytes| bytes <= self.remaining());
+        if !fits {
+            return Err(MediumError::Io(unexpected_eof()));
+        }
+        let mut out = vec![T::default(); count];
+        if self.scratch.len() < LOAD_CHUNK_BYTES {
+            self.scratch.resize(LOAD_CHUNK_BYTES, 0);
+        }
+        let per_chunk = LOAD_CHUNK_BYTES / WIDTH;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < count {
+            let take = (count - done).min(per_chunk);
+            let bytes = &mut scratch[..take * WIDTH];
+            if let Err(e) = self.read_exact(bytes) {
+                result = Err(e);
+                break;
+            }
+            for (dst, group) in out[done..done + take].iter_mut().zip(bytes.chunks_exact(WIDTH)) {
+                let mut raw = [0u8; WIDTH];
+                raw.copy_from_slice(group);
+                *dst = decode(raw);
+            }
+            done += take;
+        }
+        self.scratch = scratch;
+        result.map(|()| out)
+    }
+
+    fn read_f32s(&mut self, count: usize) -> Result<Vec<f32>, MediumError> {
+        self.read_le_values(count, f32::from_le_bytes)
+    }
+
+    fn read_i64s(&mut self, count: usize) -> Result<Vec<i64>, MediumError> {
+        self.read_le_values(count, i64::from_le_bytes)
+    }
+
+    /// Hash the rest of the file and compare with the stored digest.
+    ///
+    /// Mirrors `verify_blake3_trailing`: no check for a file too short to hold
+    /// one; an I/O error if the file turns out shorter than its length at
+    /// open; `ChecksumMismatch` when the digests differ.
+    fn finish(mut self) -> Result<(), MediumError> {
+        if self.hasher.is_none() {
+            return Ok(());
+        }
+        if self.scratch.len() < LOAD_CHUNK_BYTES {
+            self.scratch.resize(LOAD_CHUNK_BYTES, 0);
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        while self.pos < self.size {
+            let want = (self.size - self.pos).min(scratch.len() as u64) as usize;
+            match self.file.read(&mut scratch[..want]) {
+                Ok(0) => return Err(MediumError::Io(unexpected_eof())),
+                Ok(n) => Self::absorb(
+                    &mut self.hasher,
+                    &mut self.tail,
+                    self.size,
+                    &mut self.pos,
+                    &scratch[..n],
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(MediumError::Io(e)),
+            }
+        }
+        let expected = self.hasher.take().map(|h| h.finalize());
+        match expected {
+            Some(expected) if expected.as_bytes() != &self.tail => Err(MediumError::ChecksumMismatch),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What the first four bytes of a `.hrm` say it is.
+enum ParsedHrm {
+    /// Flat v1: the caller loads it with `Medium::load` and converts.
+    V1,
+    /// Native chiral v2, fully parsed.
+    V2(Box<ChiralMedium>),
 }
 
 /// Offsets of the wall-clock timestamp in a .hrm header.
@@ -637,7 +886,208 @@ impl ChiralMedium {
     /// Auto-detects v1 vs v2 format:
     /// - v1: loads as Medium, then wraps with from_medium()
     /// - v2: loads native chiral format
+    ///
+    /// One pass: the file is opened once, parsed as it is read, and its
+    /// trailing blake3 digest is checked over the same bytes (see
+    /// [`VerifiedReader`]). The digest verdict is taken BEFORE the parse
+    /// result is looked at, so a file that fails it is `ChecksumMismatch`
+    /// whatever else is wrong with it — the order the two-pass loader
+    /// (`load_reference`, kept for the equivalence tests) established, and the
+    /// reason drift never surfaces as a confusing parse error.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, MediumError> {
+        let path_ref = path.as_ref();
+        let mut src = VerifiedReader::open(path_ref)?;
+        let parsed = Self::parse_stream(&mut src);
+        src.finish()?;
+        match parsed? {
+            ParsedHrm::V2(chiral) => Ok(*chiral),
+            ParsedHrm::V1 => {
+                // v1 format — load as Medium and convert
+                let medium = Medium::load(path_ref)?;
+                Ok(ChiralMedium::from_medium(&medium))
+            }
+        }
+    }
+
+    /// Parse a `.hrm` from its first byte.
+    fn parse_stream(src: &mut VerifiedReader) -> Result<ParsedHrm, MediumError> {
+        // Read magic bytes
+        let mut magic = [0u8; 4];
+        src.read_exact(&mut magic)?;
+
+        if magic == HRM_MAGIC {
+            Ok(ParsedHrm::V1)
+        } else if magic == HRM_MAGIC_V2 {
+            Self::parse_v2(src).map(|c| ParsedHrm::V2(Box::new(c)))
+        } else {
+            Err(MediumError::InvalidMagic)
+        }
+    }
+
+    /// Parse v2 chiral format (source already past magic bytes).
+    fn parse_v2(src: &mut VerifiedReader) -> Result<Self, MediumError> {
+        // Version
+        let version = src.read_u32_le()?;
+        if version != HRM_VERSION_CHIRAL {
+            return Err(MediumError::UnsupportedVersion(version));
+        }
+
+        // Timestamp (skip)
+        let mut ts_bytes = [0u8; 8];
+        src.read_exact(&mut ts_bytes)?;
+
+        // Read hemispheres
+        let left = Self::parse_hemisphere(src)?;
+        let right = Self::parse_hemisphere(src)?;
+
+        // #367: each section length is read straight from the file and used to
+        // size an allocation. Cap each section like the metadata path does.
+        // (`read_bytes` additionally refuses a length the file cannot hold.)
+        const MAX_SECTION_BYTES: usize = 256 * 1024 * 1024;
+        let guard_section = |len: usize, what: &str| -> Result<(), MediumError> {
+            if len > MAX_SECTION_BYTES {
+                return Err(MediumError::CorruptHrm(format!(
+                    "implausible {what}_len={len} (max {MAX_SECTION_BYTES}) — .hrm layout desync"
+                )));
+            }
+            Ok(())
+        };
+
+        // Read callosum
+        let callosum_len = src.read_u32_le()? as usize;
+        guard_section(callosum_len, "callosum")?;
+        let callosum_bytes = src.read_bytes(callosum_len)?;
+        let callosum: CorpusCallosum = bincode::deserialize(&callosum_bytes)
+            .map_err(MediumError::Serialization)?;
+
+        // Read scales
+        let scales_len = src.read_u32_le()? as usize;
+        guard_section(scales_len, "scales")?;
+        let scales_bytes = src.read_bytes(scales_len)?;
+        let scales_vec: Vec<(uuid::Uuid, ChiralScale)> = bincode::deserialize(&scales_bytes)
+            .map_err(MediumError::Serialization)?;
+        let scales: HashMap<uuid::Uuid, ChiralScale> = scales_vec.into_iter().collect();
+
+        // Read ID mappings
+        let lr_len = src.read_u32_le()? as usize;
+        guard_section(lr_len, "id_map")?;
+        let lr_bytes = src.read_bytes(lr_len)?;
+        let lr_vec: Vec<(uuid::Uuid, uuid::Uuid)> = bincode::deserialize(&lr_bytes)
+            .map_err(MediumError::Serialization)?;
+        let left_to_right: HashMap<uuid::Uuid, uuid::Uuid> = lr_vec.iter().cloned().collect();
+        let right_to_left: HashMap<uuid::Uuid, uuid::Uuid> =
+            lr_vec.into_iter().map(|(l, r)| (r, l)).collect();
+
+        Ok(ChiralMedium {
+            left,
+            right,
+            callosum,
+            fano: FanoPlane::new(),
+            scales,
+            left_to_right,
+            right_to_left,
+        })
+    }
+
+    /// Parse one hemisphere. Section by section the same reads, guards and
+    /// errors as `read_hemisphere_reference`; the numeric sections are read in
+    /// bulk instead of one value at a time.
+    fn parse_hemisphere(src: &mut VerifiedReader) -> Result<Hemisphere, MediumError> {
+        // Hand
+        let hand = match src.read_u8()? {
+            0 => Hand::Left,
+            1 => Hand::Right,
+            _ => return Err(MediumError::InvalidMagic), // Reuse error for bad hand byte
+        };
+
+        // Dimensions
+        let dims = src.read_u32_le()? as usize;
+
+        // Wavefront count
+        let n = src.read_u32_le()? as usize;
+
+        // #367: `n` and `dims` come straight from the file. Validate the tensor
+        // size before allocating so a corrupt count can't request a multi-TB
+        // Vec and abort the process.
+        // 1 billion f32 = 4 GiB ceiling — far above any real hemisphere.
+        const MAX_WAVEFRONT_ELEMS: u64 = 1024 * 1024 * 1024;
+        let wf_elems = (n as u64).checked_mul(dims as u64);
+        match wf_elems {
+            Some(e) if e <= MAX_WAVEFRONT_ELEMS => {}
+            _ => {
+                return Err(MediumError::CorruptHrm(format!(
+                    "implausible wavefront tensor n={n} dims={dims} (max {MAX_WAVEFRONT_ELEMS} elems) — .hrm layout desync"
+                )));
+            }
+        }
+
+        // Wavefronts tensor
+        let wf_data = src.read_f32s(n * dims)?;
+        let wavefronts = if n > 0 {
+            Array2::from_shape_vec((n, dims), wf_data).unwrap()
+        } else {
+            Array2::zeros((0, dims))
+        };
+
+        // Energy, frequency, phase
+        let energy_data = src.read_f32s(n)?;
+        let freq_data = src.read_f32s(n)?;
+        let phase_data = src.read_f32s(n)?;
+
+        // Timestamps
+        let timestamps = src.read_i64s(n)?;
+
+        // Metadata — try current format first, fall back to pre-NCS format without modality
+        let meta_len = src.read_u32_le()? as usize;
+        // Sanity cap: 256 MiB. Anything larger means we walked off the rails
+        // (the count/timestamps section above was misaligned).
+        const MAX_META_BYTES: usize = 256 * 1024 * 1024;
+        if meta_len > MAX_META_BYTES {
+            return Err(MediumError::CorruptHrm(format!(
+                "implausible meta_len={meta_len} (max {MAX_META_BYTES}) — file layout desync at hemisphere {hand:?}"
+            )));
+        }
+        let meta_bytes = src.read_bytes(meta_len)?;
+        let metadata: Vec<WavefrontMeta> = decode_wavefront_metadata(&meta_bytes)?;
+
+        // #362: see `read_hemisphere_reference` — a count that disagrees with
+        // the metadata length is a structural desync, not something to index
+        // through.
+        if metadata.len() != n || timestamps.len() != n {
+            return Err(MediumError::CorruptHrm(format!(
+                "hemisphere {:?} section-size desync: count={} metadata={} timestamps={}",
+                hand, n, metadata.len(), timestamps.len()
+            )));
+        }
+
+        // Build ID index
+        let mut id_to_index = HashMap::with_capacity(metadata.len());
+        for (i, meta) in metadata.iter().enumerate() {
+            id_to_index.insert(meta.id, i);
+        }
+
+        let len = n;
+        Ok(Hemisphere {
+            hand,
+            wavefronts,
+            energy: Array1::from_vec(energy_data),
+            frequency: Array1::from_vec(freq_data),
+            phase: Array1::from_vec(phase_data),
+            timestamps,
+            metadata,
+            id_to_index,
+            dims,
+            len,
+        })
+    }
+
+    /// The loader as it was before the single-pass rewrite: one full pass to
+    /// verify the digest, a second open to parse, one `read_exact` per value.
+    /// Kept, unchanged, as the reference the equivalence tests and the load
+    /// bench compare [`Self::load`] against. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn load_reference<P: AsRef<Path>>(path: P) -> Result<Self, MediumError> {
+        use std::io::BufReader;
         let path_ref = path.as_ref();
 
         // Verify trailing blake3 checksum before parsing. Catches the kind of
@@ -659,14 +1109,15 @@ impl ChiralMedium {
             Ok(ChiralMedium::from_medium(&medium))
         } else if magic == HRM_MAGIC_V2 {
             // v2 format — load native chiral
-            Self::load_v2(reader)
+            Self::load_v2_reference(reader)
         } else {
             Err(MediumError::InvalidMagic)
         }
     }
 
-    /// Load v2 chiral format (reader already past magic bytes).
-    fn load_v2(mut reader: BufReader<File>) -> Result<Self, MediumError> {
+    /// Load v2 chiral format (reader already past magic bytes). Reference path.
+    #[cfg(test)]
+    fn load_v2_reference(mut reader: std::io::BufReader<File>) -> Result<Self, MediumError> {
         // Version
         let mut version_bytes = [0u8; 4];
         reader.read_exact(&mut version_bytes)?;
@@ -680,8 +1131,8 @@ impl ChiralMedium {
         reader.read_exact(&mut ts_bytes)?;
 
         // Read hemispheres
-        let left = Self::read_hemisphere(&mut reader, Hand::Left)?;
-        let right = Self::read_hemisphere(&mut reader, Hand::Right)?;
+        let left = Self::read_hemisphere_reference(&mut reader, Hand::Left)?;
+        let right = Self::read_hemisphere_reference(&mut reader, Hand::Right)?;
 
         // #367: each section length is read straight from the file and used to
         // size an allocation BEFORE any body bytes are read and before the
@@ -798,8 +1249,10 @@ impl ChiralMedium {
         Ok(())
     }
 
-    /// Read a hemisphere from the input stream.
-    fn read_hemisphere<R: Read>(r: &mut R, _expected_hand: Hand) -> Result<Hemisphere, MediumError> {
+    /// Read a hemisphere from the input stream. Reference path (see
+    /// [`Self::load_reference`]); [`Self::parse_hemisphere`] is the live one.
+    #[cfg(test)]
+    fn read_hemisphere_reference<R: Read>(r: &mut R, _expected_hand: Hand) -> Result<Hemisphere, MediumError> {
         // Hand
         let mut hand_byte = [0u8; 1];
         r.read_exact(&mut hand_byte)?;

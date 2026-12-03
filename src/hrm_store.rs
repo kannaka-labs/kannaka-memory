@@ -438,6 +438,36 @@ pub struct FacetBackfillStats {
 
 static BULK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Which implementation of the load path [`HrmStore::load_with`] runs.
+#[derive(Clone, Copy)]
+enum LoadPath {
+    /// The live one: single-pass file read, bulk fill of the flat view.
+    Fast,
+    /// The pre-rewrite one, kept as the reference for the equivalence tests.
+    #[cfg(test)]
+    Reference,
+}
+
+/// The flat medium's row tensor, read-only.
+///
+/// The bulk fill in [`HrmStore::sync_medium_from_chiral_bulk`] reaches the
+/// tensor only through this function and [`flat_rows_mut`], so that there is
+/// exactly one place to change if `WavefrontStore` stops exposing the field
+/// (a Gram-matrix cache that must be dropped when rows change wants every
+/// write to go through an invalidating accessor: these two bodies become
+/// `store.wavefronts()` and `store.wavefronts_mut()`).
+#[inline]
+fn flat_rows(store: &crate::medium::WavefrontStore) -> &ndarray::Array2<f32> {
+    store.wavefronts()
+}
+
+/// The flat medium's row tensor, for writing rows or replacing the tensor.
+/// See [`flat_rows`].
+#[inline]
+fn flat_rows_mut(store: &mut crate::medium::WavefrontStore) -> &mut ndarray::Array2<f32> {
+    store.wavefronts_mut()
+}
+
 pub struct HrmStore {
     /// The underlying holographic resonance medium
     medium: Medium,
@@ -588,6 +618,20 @@ impl HrmStore {
     }
 
     pub fn load(pipeline: EncodingPipeline, hrm_path: PathBuf) -> Result<Self, StoreError> {
+        Self::load_with(pipeline, hrm_path, LoadPath::Fast)
+    }
+
+    /// [`Self::load`] as it ran before the load path was made cheaper: the
+    /// two-pass, value-at-a-time file reader and the row-at-a-time fill of
+    /// the flat view. Same steps in the same order, so the store it returns
+    /// is what `load` must equal. Test builds only — the equivalence tests and
+    /// the load bench in `hrm_store/load_equivalence_tests.rs` use it.
+    #[cfg(test)]
+    pub(crate) fn load_reference(pipeline: EncodingPipeline, hrm_path: PathBuf) -> Result<Self, StoreError> {
+        Self::load_with(pipeline, hrm_path, LoadPath::Reference)
+    }
+
+    fn load_with(pipeline: EncodingPipeline, hrm_path: PathBuf, which: LoadPath) -> Result<Self, StoreError> {
         // #934 P3: reclaim `.kannaka-tmp-*` orphaned by a hard kill between
         // create and rename. Here because it is the one path every binary that
         // touches a store goes through, and because the store directory is
@@ -610,7 +654,12 @@ impl HrmStore {
         };
 
         // Try loading as ChiralMedium first (handles both v1 and v2)
-        match ChiralMedium::load(&hrm_path) {
+        let chiral_loaded = match which {
+            LoadPath::Fast => ChiralMedium::load(&hrm_path),
+            #[cfg(test)]
+            LoadPath::Reference => ChiralMedium::load_reference(&hrm_path),
+        };
+        match chiral_loaded {
             Ok(chiral) => {
                 // For v2 files, start with empty Medium (will be synced from chiral)
                 // For v1 files auto-converted, also load the raw Medium
@@ -635,7 +684,11 @@ impl HrmStore {
                     merge_carriers: HashMap::new(),
                 };
                 // Populate flat medium view for backward compat (observe, coherence matrix, etc.)
-                store.sync_medium_from_chiral();
+                match which {
+                    LoadPath::Fast => store.sync_medium_from_chiral(),
+                    #[cfg(test)]
+                    LoadPath::Reference => store.sync_medium_from_chiral_rowwise(),
+                }
                 // #1008: before the cache is built, so `all_memories()` and
                 // anything reading amplitude sees the clamped value too.
                 store.clamp_persisted_energy();
@@ -1133,6 +1186,18 @@ impl HrmStore {
         self.save_reactivation_merge(false);
     }
 
+    /// Read the reactivation sidecar again, as `load` does.
+    ///
+    /// For a store that was loaded a moment ago on another thread while this
+    /// process kept answering recalls from the previous one (`swarm serve`'s
+    /// background reload): the previous store flushes its counts, then the new
+    /// one calls this, and holds the counts a load at that instant would have
+    /// read. The sidecar is merged by maximum on every write, so reading it a
+    /// second time can only move a count forward.
+    pub fn refresh_reactivation(&mut self) {
+        self.load_reactivation();
+    }
+
     /// Load reactivation counts from the sidecar into the cache. ADR-0036 Phase 1.
     fn load_reactivation(&mut self) {
         let path = self.hrm_path.with_extension("reactivation.json");
@@ -1318,6 +1383,154 @@ impl HrmStore {
     /// bulk load, in `end_bulk`). Rows are raw appends — no interference pass —
     /// so it costs one id lookup per row, not the flat medium's O(n) insert.
     pub fn sync_medium_from_chiral(&mut self) {
+        if !self.sync_medium_from_chiral_bulk() {
+            self.sync_medium_from_chiral_rowwise();
+        }
+    }
+
+    /// Append the right-hemisphere rows the flat view lacks in one step.
+    ///
+    /// Returns `false`, having changed nothing, when the two stores are not in
+    /// the ordinary shape (a hemisphere that is not `WAVEFRONT_DIM` wide, flat
+    /// tensors whose lengths disagree); the caller then runs the row-wise path,
+    /// so whatever that path does with such a store it still does.
+    ///
+    /// What the row-wise path leaves behind, and this reproduces:
+    ///
+    /// - rows are appended in right-hemisphere order, skipping an id the flat
+    ///   view already holds (including one appended earlier in the same call,
+    ///   so a duplicated id keeps its first row);
+    /// - tensor capacity is the one repeated doubling reaches (8, 16, 32, …):
+    ///   the smallest such value that holds every row. Rows past the live
+    ///   count are zero, as freshly doubled rows are;
+    /// - energy, frequency and phase are the hemisphere's; the id is the
+    ///   hemisphere's; the flat metadata is a fresh `WavefrontMeta` holding
+    ///   only that id and the content;
+    /// - the flat timestamp and the fresh metadata's `created_at` are the wall
+    ///   clock at the moment the row is appended (not the memory's own time —
+    ///   that has always been so for the flat view);
+    /// - `total_energy_added` grows by each row's energy, in row order.
+    ///
+    /// What it no longer does is copy the tensor once per doubling, copy each
+    /// row to a temporary `Vec`, write a row one indexed element at a time, or
+    /// compute a born phase that the next line overwrote.
+    fn sync_medium_from_chiral_bulk(&mut self) -> bool {
+        use crate::medium::WAVEFRONT_DIM;
+        use ndarray::{s, Array1, Array2};
+
+        let Some(ref chiral) = self.chiral else {
+            return true;
+        };
+        let right = &chiral.right;
+        let n = right.count();
+        if n == 0 {
+            return true;
+        }
+        let store = &mut self.medium.store;
+        let cap = flat_rows(store).nrows();
+        let ordinary = right.wavefronts.ncols() == WAVEFRONT_DIM
+            && right.wavefronts.nrows() >= n
+            && right.metadata.len() >= n
+            && right.energy.len() >= n
+            && right.frequency.len() >= n
+            && right.phase.len() >= n
+            && store.dims == WAVEFRONT_DIM
+            && flat_rows(store).ncols() == WAVEFRONT_DIM
+            && store.len <= cap
+            && store.energy.len() == cap
+            && store.frequency.len() == cap
+            && store.phase.len() == cap
+            && store.metadata.len() == store.len
+            && store.timestamps.len() == store.len;
+        if !ordinary {
+            return false;
+        }
+
+        // Right rows the flat view lacks, first occurrence of an id only.
+        let mut missing: Vec<usize> = Vec::new();
+        let mut appended_here = std::collections::HashSet::new();
+        for (i, meta) in right.metadata.iter().take(n).enumerate() {
+            if store.id_to_index.contains_key(&meta.id) || !appended_here.insert(meta.id) {
+                continue;
+            }
+            missing.push(i);
+        }
+        if missing.is_empty() {
+            return true;
+        }
+
+        let old_len = store.len;
+        let new_len = old_len + missing.len();
+        let mut new_cap = cap;
+        while new_len > new_cap {
+            new_cap = if new_cap == 0 { 8 } else { new_cap * 2 };
+        }
+        if new_cap != cap {
+            // Growing means `new_len > cap`, so every row from `old_len` to the
+            // old capacity is about to be overwritten: only the live rows need
+            // to move across. The rest of the new tensors is zero.
+            let mut wavefronts = Array2::<f32>::zeros((new_cap, WAVEFRONT_DIM));
+            let mut energy = Array1::<f32>::zeros(new_cap);
+            let mut frequency = Array1::<f32>::zeros(new_cap);
+            let mut phase = Array1::<f32>::zeros(new_cap);
+            if old_len > 0 {
+                wavefronts
+                    .slice_mut(s![..old_len, ..])
+                    .assign(&flat_rows(store).slice(s![..old_len, ..]));
+                energy.slice_mut(s![..old_len]).assign(&store.energy.slice(s![..old_len]));
+                frequency.slice_mut(s![..old_len]).assign(&store.frequency.slice(s![..old_len]));
+                phase.slice_mut(s![..old_len]).assign(&store.phase.slice(s![..old_len]));
+            }
+            *flat_rows_mut(store) = wavefronts;
+            store.energy = energy;
+            store.frequency = frequency;
+            store.phase = phase;
+        }
+
+        // Copy the rows, a run of consecutive source rows per block copy.
+        {
+            let flat = flat_rows_mut(store);
+            let mut k = 0;
+            while k < missing.len() {
+                let mut run = 1;
+                while k + run < missing.len() && missing[k + run] == missing[k] + run {
+                    run += 1;
+                }
+                let (src, dst) = (missing[k], old_len + k);
+                flat.slice_mut(s![dst..dst + run, ..])
+                    .assign(&right.wavefronts.slice(s![src..src + run, ..]));
+                k += run;
+            }
+        }
+
+        store.timestamps.reserve(missing.len());
+        store.metadata.reserve(missing.len());
+        store.id_to_index.reserve(missing.len());
+        for (k, &i) in missing.iter().enumerate() {
+            let index = old_len + k;
+            let meta = &right.metadata[i];
+            let energy = right.energy[i];
+            store.energy[index] = energy;
+            store.frequency[index] = right.frequency[i];
+            store.phase[index] = right.phase[i];
+            store.timestamps.push(chrono::Utc::now().timestamp_millis());
+            store
+                .metadata
+                .push(crate::medium::WavefrontMeta::new(meta.id, meta.content.clone()));
+            store.id_to_index.insert(meta.id, index);
+            self.medium.total_energy_added += energy;
+        }
+        self.medium.store.len = new_len;
+        true
+    }
+
+    /// The row-at-a-time form of [`Self::sync_medium_from_chiral`]: one
+    /// `add_wavefront` per missing row, the flat tensors doubling as they
+    /// fill. It defines what the flat view must look like afterwards. The
+    /// bulk path produces the same view in one allocation and hands any shape
+    /// it does not recognise back to this one; the load-equivalence tests
+    /// compare the two.
+    fn sync_medium_from_chiral_rowwise(&mut self) {
         if let Some(ref chiral) = self.chiral {
             if chiral.right.count() > 0 {
                 // Append the right-hemisphere rows the flat view lacks
@@ -3516,6 +3729,11 @@ impl Drop for HrmStore {
 
 
 }
+
+/// Old loader against new loader, and the load bench. In its own file so the
+/// main test module below stays out of this change's way.
+#[cfg(test)]
+mod load_equivalence_tests;
 
 #[cfg(test)]
 mod tests {
