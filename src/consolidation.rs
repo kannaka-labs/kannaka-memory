@@ -1207,9 +1207,32 @@ impl ConsolidationEngine {
     /// `amplitude *= (1.0 - destructive_penalty * dt)` produces exponential decay
     /// consistent with the wave function, avoiding the cliff-edge behavior of
     /// flat subtraction (which could instantly kill high-amplitude memories).
+    ///
+    /// One step per memory per pass. `dt` is "one consolidation time-step", but
+    /// the step used to be taken once per destructive PAIR, so a memory with k
+    /// anti-phase neighbours lost `(1 - penalty)^k` in a single dream: at the
+    /// default 0.5, five neighbours take a memory at the amplitude ceiling
+    /// below the prune threshold. Replayed on a copy of prime's store
+    /// (2026-12-03): 304 of 357 live memories under a week old were touched and
+    /// 226 of them ghosted in one night, with up to 317 steps on one memory.
+    /// Being in more destructive pairs now makes a memory no weaker than being
+    /// in one; repeated nights still compound, which is the decay the formula
+    /// describes. `KANNAKA_PRUNE_PER_PAIR=1` restores the old stepping for
+    /// comparison runs.
     fn stage_prune(&self, engine: &mut ResonanceEngine, pairs: &[InterferencePair]) -> usize {
+        let per_pair = std::env::var("KANNAKA_PRUNE_PER_PAIR").as_deref() == Ok("1");
+        self.stage_prune_stepped(engine, pairs, per_pair)
+    }
+
+    fn stage_prune_stepped(
+        &self,
+        engine: &mut ResonanceEngine,
+        pairs: &[InterferencePair],
+        per_pair: bool,
+    ) -> usize {
         let mut count = 0;
         let dt = 1.0; // one consolidation time-step
+        let mut stepped: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         for pair in pairs.iter().filter(|p| p.kind == Interference::Destructive) {
             for id in &[pair.id_a, pair.id_b] {
                 if let Some(mem) = engine.store.get_mut(id).ok().flatten() {
@@ -1245,6 +1268,9 @@ impl ConsolidationEngine {
                     // ghost (amplitude already 0) renews its window every dream and defeats
                     // stage_compact_ghosts, so ghosts with a retained anti-phase neighbor
                     // never age out (mirrors memory.rs record_retrieval's != 0.0 guard).
+                    if !per_pair && !stepped.insert(*id) {
+                        continue; // already took this pass's step
+                    }
                     let was_live = mem.amplitude != 0.0;
                     // Proportional dampening: stronger memories lose more absolute amplitude
                     // but the same fraction, matching exponential decay semantics.
@@ -4432,6 +4458,47 @@ mod tests {
             after_old, strong,
             "the aged control was dampened, so protection was not on and the other              assertion proves nothing"
         );
+    }
+
+    #[test]
+    fn a_memory_in_many_destructive_pairs_takes_one_step_per_pass() {
+        let mut engine = make_engine();
+        let hub = insert_with_phase_and_layer(&mut engine, "said on air this morning", 0.0, 0);
+        let lone = insert_with_phase_and_layer(&mut engine, "one quarrel only", 0.0, 0);
+        let neighbours: Vec<Uuid> = (0..6)
+            .map(|i| insert_with_phase_and_layer(&mut engine, &format!("anti-phase neighbour {i}"), 3.14, 0))
+            .collect();
+        for id in [hub, lone] {
+            engine.store.get_mut(&id).ok().flatten().unwrap().amplitude = AMPLITUDE_CEILING;
+        }
+        let mut pairs: Vec<InterferencePair> = neighbours
+            .iter()
+            .map(|n| InterferencePair { id_a: hub, id_b: *n, similarity: 0.9, kind: Interference::Destructive })
+            .collect();
+        pairs.push(InterferencePair { id_a: lone, id_b: neighbours[0], similarity: 0.9, kind: Interference::Destructive });
+
+        let eng = ConsolidationEngine::default();
+        let one_step = AMPLITUDE_CEILING * (1.0 - eng.destructive_penalty);
+        assert!(
+            AMPLITUDE_CEILING * (1.0 - eng.destructive_penalty).powi(6) < eng.prune_threshold,
+            "fixture: six per-pair steps must be enough to ghost, or the control below proves nothing"
+        );
+
+        let pruned = eng.stage_prune_stepped(&mut engine, &pairs, false);
+        let amp = |e: &ResonanceEngine, id: &Uuid| e.store.get(id).unwrap().unwrap().amplitude;
+        assert!((amp(&engine, &hub) - one_step).abs() < 1e-5, "six pairs took {} not one step", amp(&engine, &hub));
+        assert!((amp(&engine, &lone) - one_step).abs() < 1e-5);
+        assert_eq!(amp(&engine, &hub), amp(&engine, &lone), "more pairs must not mean weaker");
+        assert_eq!(pruned, 0);
+
+        // A second pass is a second step: nights still compound.
+        eng.stage_prune_stepped(&mut engine, &pairs, false);
+        assert!((amp(&engine, &hub) - one_step * (1.0 - eng.destructive_penalty)).abs() < 1e-5);
+
+        // Control: the old stepping ghosts the same memory in one pass.
+        engine.store.get_mut(&hub).ok().flatten().unwrap().amplitude = AMPLITUDE_CEILING;
+        eng.stage_prune_stepped(&mut engine, &pairs, true);
+        assert_eq!(amp(&engine, &hub), 0.0);
     }
 
     #[test]
