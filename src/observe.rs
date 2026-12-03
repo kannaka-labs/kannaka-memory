@@ -741,6 +741,54 @@ mod tests {
         assert!(report.largest_cluster_size >= 2);
     }
 
+    // `kannaka clusters` prints `cluster_report()` on its own instead of the
+    // cluster section of `observe()`. The two must serialize identically, and
+    // the short path must not run the assessment it exists to avoid.
+    #[test]
+    fn cluster_report_alone_is_the_cluster_section_of_the_full_report() {
+        let mut engine = make_engine();
+        let bridge = ConsciousnessBridge::default();
+        let kuramoto = KuramotoSync::default();
+
+        let dim = 10_000;
+        for group in 0..3usize {
+            let mut v = vec![0.0f32; dim];
+            for x in v.iter_mut().skip(group * 200).take(100) {
+                *x = 1.0;
+            }
+            crate::wave::normalize(&mut v);
+            for i in 0..(3 + group) {
+                let mut m = HyperMemory::new(v.clone(), format!("group {group} memory {i} about one topic"));
+                m.phase = 0.1 + group as f32;
+                m.amplitude = 0.2 + 0.1 * i as f32;
+                m.hallucinated = i == 0;
+                m.xi_signature = vec![i as f32, 1.0, group as f32];
+                engine.store.insert(m).unwrap();
+            }
+        }
+        // A memory no cluster holds.
+        let mut lone = vec![0.0f32; dim];
+        lone[9_999] = 1.0;
+        engine.store.insert(HyperMemory::new(lone, "unrelated".to_string())).unwrap();
+
+        let full = MemoryIntrospector::full_report(&engine, &bridge, &kuramoto);
+        assert_eq!(full.clusters.num_clusters, 3);
+
+        // Drop the in-process cache so the short path computes for itself.
+        crate::kuramoto::test_hooks::clear_cluster_cache();
+        let assessments = crate::bridge::assess_probe::calls();
+        let alone = MemoryIntrospector::cluster_report(&engine, &kuramoto);
+        assert_eq!(
+            crate::bridge::assess_probe::calls(),
+            assessments,
+            "cluster_report must not run a consciousness assessment"
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&alone).unwrap(),
+            serde_json::to_string_pretty(&full.clusters).unwrap(),
+        );
+    }
+
     #[test]
     fn full_report_all_sections_populated() {
         let mut engine = make_engine();
