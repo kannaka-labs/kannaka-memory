@@ -458,14 +458,14 @@ enum LoadPath {
 /// `store.wavefronts()` and `store.wavefronts_mut()`).
 #[inline]
 fn flat_rows(store: &crate::medium::WavefrontStore) -> &ndarray::Array2<f32> {
-    &store.wavefronts
+    store.wavefronts()
 }
 
 /// The flat medium's row tensor, for writing rows or replacing the tensor.
 /// See [`flat_rows`].
 #[inline]
 fn flat_rows_mut(store: &mut crate::medium::WavefrontStore) -> &mut ndarray::Array2<f32> {
-    &mut store.wavefronts
+    store.wavefronts_mut()
 }
 
 pub struct HrmStore {
