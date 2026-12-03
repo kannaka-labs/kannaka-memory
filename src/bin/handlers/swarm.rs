@@ -1189,6 +1189,20 @@ fn _handle_serve_msg(
         .map(|j| j.select(text, chrono::Utc::now()))
         .unwrap_or_default();
     let journal_section = ask_journal.and_then(|j| j.prompt_section(&journal_shown));
+    // Her said-memories that the last dream found in destructive interference,
+    // shown when she is asked about conflicts. Rides in the same section slot.
+    let journal_section = match (
+        journal_section,
+        kannaka_memory::ask_journal::said_conflicts_section(
+            &kannaka_memory::config::KannakaConfig::data_dir(),
+            text,
+        ),
+    ) {
+        (Some(j), Some(c)) => Some(format!("{j}
+
+{c}")),
+        (j, c) => j.or(c),
+    };
     // `ask_remote_with_journal` runs the wrapper each mode names (attention /
     // no_recall / full scan without tools) with this run's prompt arm threaded
     // into the system prompt; unset is baseline. No journal section is the

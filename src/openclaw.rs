@@ -2720,7 +2720,7 @@ impl KannakaMemorySystem {
                 serde_json::json!({"id": id.to_string(), "destructive_pairs": n, "text": text})
             }).collect();
             let doc = serde_json::json!({"dreamed_at": chrono::Utc::now().to_rfc3339(), "conflicts": rows});
-            let path = crate::config::KannakaConfig::data_dir().join("said-conflicts.json");
+            let path = crate::config::KannakaConfig::data_dir().join(crate::ask_journal::SAID_CONFLICTS_FILE);
             if let Err(e) = std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap_or_default()) {
                 eprintln!("[dream] could not write {}: {e}", path.display());
             }

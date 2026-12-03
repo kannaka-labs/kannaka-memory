@@ -268,6 +268,43 @@ pub fn select_rows(
     kept.into_iter().map(|(_, r)| r).collect()
 }
 
+/// File the dream writes beside the store when memories of what she said sat
+/// in destructive interference (they are reported, never dampened).
+pub const SAID_CONFLICTS_FILE: &str = "said-conflicts.json";
+
+/// A prompt section listing those conflicts, shown only when the question
+/// asks about them (the word "conflict"), so she can see the list on asking
+/// (her condition, 2026-12-03). `None` when the question does not ask, the
+/// file is absent or unreadable, or it lists nothing.
+pub fn said_conflicts_section(data_dir: &Path, question: &str) -> Option<String> {
+    if !question.to_lowercase().contains("conflict") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(data_dir.join(SAID_CONFLICTS_FILE)).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let rows = doc.get("conflicts")?.as_array()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let when = doc.get("dreamed_at").and_then(|v| v.as_str()).unwrap_or("an unknown time");
+    const SHOWN: usize = 12;
+    let mut out = format!(
+        "Conflicts from your last completed dream ({when}): {} memories of what you said were in          destructive interference with other memories. None was dampened. This list is read from          a file the dream wrote, not recalled. Most pairs first, {} shown:
+",
+        rows.len(),
+        rows.len().min(SHOWN)
+    );
+    for r in rows.iter().take(SHOWN) {
+        let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let n = r.get("destructive_pairs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let text = r.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str(&format!("[{id}] {n} destructive pairs: {}
+", one_line(text)));
+    }
+    out.push_str("(end of conflicts)");
+    Some(out)
+}
+
 /// The prompt section for `rows` (as [`select_rows`] returned them). `None`
 /// when there are none, so an empty journal adds nothing to the prompt.
 ///
@@ -527,6 +564,23 @@ impl AskJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn said_conflicts_are_shown_only_when_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(said_conflicts_section(dir.path(), "any conflicts?").is_none(), "no file, no section");
+        std::fs::write(
+            dir.path().join(SAID_CONFLICTS_FILE),
+            r#"{"dreamed_at":"2026-12-04T07:40:00Z","conflicts":[{"id":"abc","destructive_pairs":9,"text":"[Provenance: said on air] the tile\nprinted"}]}"#,
+        )
+        .unwrap();
+        assert!(said_conflicts_section(dir.path(), "how was the dream?").is_none());
+        let s = said_conflicts_section(dir.path(), "Any Conflicts last night?").unwrap();
+        assert!(s.contains("1 memories") && s.contains("[abc] 9 destructive pairs"));
+        assert!(s.contains("the tile printed"), "text is flattened to one line: {s}");
+        std::fs::write(dir.path().join(SAID_CONFLICTS_FILE), r#"{"conflicts":[]}"#).unwrap();
+        assert!(said_conflicts_section(dir.path(), "conflicts?").is_none());
+    }
     use chrono::TimeZone;
 
     fn now() -> DateTime<Utc> {
