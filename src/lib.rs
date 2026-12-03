@@ -171,6 +171,14 @@ pub mod beacon;
 // posture. The NATS/LLM wiring is in bin/handlers/swarm.rs.
 pub mod serve_guard;
 
+// Background store reload for `swarm serve`: load the next store on another
+// thread, keep answering from the current one, swap between requests.
+pub mod serve_reload;
+
+// Heap meter for the load bench. Test builds of this library only.
+#[cfg(test)]
+mod alloc_meter;
+
 // Re-export canonical consciousness types
 pub use consciousness::{
     ConsciousnessLevel, ConsciousnessMetrics, ConsciousnessState,

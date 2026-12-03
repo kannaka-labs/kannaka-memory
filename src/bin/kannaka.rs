@@ -586,17 +586,37 @@ fn close_join_write_window(
 /// NATS URL and whether this node publishes.
 static SYSTEM_RUNTIME: std::sync::OnceLock<(PathBuf, String, bool)> = std::sync::OnceLock::new();
 
-/// Load the store from disk again, configured the way `main` configured the
-/// system this process started with. `swarm serve` uses it to serve a store
-/// that changed without restarting.
+/// Get ready to load the store from disk again, configured the way `main`
+/// configured the system this process started with, and return the load
+/// itself as a closure that may run on another thread. `swarm serve` uses it
+/// to serve a store that changed without restarting, and without making the
+/// requests that arrive meanwhile wait for the load.
+///
+/// The split is where the process environment stops being written. Building
+/// the encoding pipelines exports the selected encoder with
+/// `std::env::set_var` (and can exit the process on a bad encoder
+/// configuration), so that part runs here, on the caller's thread, exactly as
+/// it did when the whole reload ran there. What is left for the closure —
+/// reading the `.hrm` and its sidecars, building the system around the store,
+/// applying `main`'s settings — reads the environment but never writes it.
+///
+/// Calling the closure straight away on the same thread is the old
+/// `reload_system`, step for step.
 #[cfg_attr(not(feature = "nats"), allow(dead_code))]
-pub(crate) fn reload_system(cfg: &KannakaConfig) -> Result<KannakaMemorySystem, String> {
+pub(crate) fn prepare_reload(
+    cfg: &KannakaConfig,
+) -> Result<impl FnOnce() -> Result<KannakaMemorySystem, String> + Send + 'static, String> {
     let (dir, nats_url, swarm_publish) = SYSTEM_RUNTIME
         .get()
-        .ok_or_else(|| "the system was not initialised by main".to_string())?;
-    let mut fresh = init_with_hrm(dir.clone(), true, cfg).map_err(|e| e.to_string())?;
-    configure_system(&mut fresh, cfg, nats_url.clone(), *swarm_publish);
-    Ok(fresh)
+        .ok_or_else(|| "the system was not initialised by main".to_string())?
+        .clone();
+    let prepared = prepare_init(dir, true, cfg);
+    let cfg = cfg.clone();
+    Ok(move || {
+        let mut fresh = finish_init(prepared).map_err(|e| e.to_string())?;
+        configure_system(&mut fresh, &cfg, nats_url, swarm_publish);
+        Ok(fresh)
+    })
 }
 
 /// The settings `main` applies to a freshly loaded system. `swarm join`
@@ -1509,6 +1529,25 @@ fn init_with_hrm(
     quiet: bool,
     cfg: &KannakaConfig,
 ) -> Result<KannakaMemorySystem, Box<dyn std::error::Error>> {
+    finish_init(prepare_init(data_dir, quiet, cfg))
+}
+
+/// Everything `init_with_hrm` decides before it touches the store file: the
+/// two encoding pipelines and the path. See [`prepare_init`].
+struct PreparedInit {
+    data_dir: PathBuf,
+    quiet: bool,
+    pipeline: kannaka_memory::EncodingPipeline,
+    engine_pipeline: kannaka_memory::EncodingPipeline,
+    hrm_path: PathBuf,
+}
+
+/// First half of `init_with_hrm`: encoder selection and the store path. This
+/// is the half that writes the process environment (`build_encoding_pipeline`
+/// exports the selection) and may exit on a bad encoder configuration, so it
+/// must run on the main thread. [`finish_init`] is the half that can run
+/// anywhere.
+fn prepare_init(data_dir: PathBuf, quiet: bool, cfg: &KannakaConfig) -> PreparedInit {
     // wavefront_dim is currently hardcoded to 10_000 — the Codebook +
     // HRM file format share the dimension, so changing it on a populated
     // HRM would require re-encoding every wavefront (destructive).
@@ -1536,6 +1575,13 @@ fn init_with_hrm(
     // `kannaka.hrm` because the parent-match guard from #81 only let
     // through paths whose parent literally equaled `data_dir`.
     let hrm_path = hrm_path_for(&data_dir, cfg);
+    PreparedInit { data_dir, quiet, pipeline, engine_pipeline, hrm_path }
+}
+
+/// Second half of `init_with_hrm`: load (or create) the store and build the
+/// system around it. Reads the environment, never writes it.
+fn finish_init(prepared: PreparedInit) -> Result<KannakaMemorySystem, Box<dyn std::error::Error>> {
+    let PreparedInit { data_dir, quiet, pipeline, engine_pipeline, hrm_path } = prepared;
 
     // Try to load existing HRM file, create new if not found
     let store = if hrm_path.exists() {

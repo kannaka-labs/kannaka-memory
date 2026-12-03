@@ -455,8 +455,11 @@ pub(crate) fn handle_swarm_serve(
     };
     let mut hrm_loaded_mtime = std::fs::metadata(&hrm_path).and_then(|m| m.modified()).ok();
     // How to pick up a changed store. The default loads it again inside this
-    // process, so the subscriptions stay open and a question that arrives
-    // during the reload waits a few seconds instead of finding nobody home.
+    // process, on a second thread: the subscriptions stay open, requests that
+    // arrive during the load are answered from the store already in memory,
+    // and the fresh one is swapped in between two requests (see
+    // `kannaka_memory::serve_reload`). Until the swap both stores are held, as
+    // they were when the load ran on this thread.
     // `KANNAKA_SERVE_RELOAD=restart` keeps the old exit-and-restart, for a
     // host too small to hold two copies of the store for a moment.
     let reload_by_restart = std::env::var("KANNAKA_SERVE_RELOAD")
@@ -466,6 +469,17 @@ pub(crate) fn handle_swarm_serve(
     let mut last_freshness_check = std::time::Instant::now();
     const FRESHNESS_CHECK_SECS: u64 = 60;
     const FRESHNESS_SETTLE: Duration = Duration::from_secs(20);
+    // The load in flight, if any. At most one at a time; its stamp is the
+    // file's modification time seen when it was started.
+    let mut reloader: kannaka_memory::serve_reload::BackgroundReload<
+        Box<kannaka_memory::openclaw::KannakaMemorySystem>,
+        std::time::SystemTime,
+    > = kannaka_memory::serve_reload::BackgroundReload::new();
+    // A load that has not come back after this long is treated like a load
+    // that failed. When the load ran on this thread a hung read stopped the
+    // watchdog heartbeat and systemd restarted the process; a hung loader
+    // thread would instead leave this loop serving a stale store for ever.
+    const RELOAD_STUCK_AFTER: Duration = Duration::from_secs(600);
 
     // systemd watchdog (#563): belt to the liveness braces. If this loop
     // itself wedges (a pathological recall, a stuck syscall), WATCHDOG=1
@@ -482,8 +496,43 @@ pub(crate) fn handle_swarm_serve(
             last_watchdog = std::time::Instant::now();
         }
 
-        // Freshness: cheap stat once a minute.
-        if last_freshness_check.elapsed().as_secs() >= FRESHNESS_CHECK_SECS {
+        // A background load that has finished is swapped in here, between two
+        // requests. Nothing below this point sees a half-replaced system.
+        let mut restart_to_reload = false;
+        match reloader.poll() {
+            kannaka_memory::serve_reload::ReloadPoll::Idle => {}
+            kannaka_memory::serve_reload::ReloadPoll::Loading => {
+                if reloader.in_flight().is_some_and(|(_, age)| age >= RELOAD_STUCK_AFTER) {
+                    eprintln!(
+                        "[swarm serve] in-place reload has not finished after {}s — falling back to a restart",
+                        RELOAD_STUCK_AFTER.as_secs()
+                    );
+                    restart_to_reload = true;
+                }
+            }
+            kannaka_memory::serve_reload::ReloadPoll::Ready(done) => {
+                swap_in_reloaded(sys, done.value);
+                hrm_loaded_mtime = Some(done.stamp);
+                hrm_pending = None;
+                eprintln!(
+                    "[swarm serve] HRM changed on disk and settled — reloaded in place, {} memories",
+                    sys.engine.store.count()
+                );
+            }
+            kannaka_memory::serve_reload::ReloadPoll::Failed { error, .. } => {
+                eprintln!("[swarm serve] in-place reload failed ({error}) — falling back to a restart");
+                restart_to_reload = true;
+            }
+        }
+
+        // Freshness: cheap stat once a minute. Skipped while a load is in
+        // flight: the file it is reading is the newest this loop knows of, and
+        // a change that lands meanwhile is seen on the first check after the
+        // swap, exactly as a change right after a reload always was.
+        if !restart_to_reload
+            && reloader.in_flight().is_none()
+            && last_freshness_check.elapsed().as_secs() >= FRESHNESS_CHECK_SECS
+        {
             last_freshness_check = std::time::Instant::now();
             if let (Some(loaded), Ok(meta)) = (hrm_loaded_mtime, std::fs::metadata(&hrm_path)) {
                 if let Ok(current) = meta.modified() {
@@ -495,7 +544,6 @@ pub(crate) fn handle_swarm_serve(
                         FRESHNESS_SETTLE,
                     );
                     hrm_pending = next_pending;
-                    let mut reload = reload;
                     if reload && !reload_by_restart {
                         // Reload in place. Until 0.17.3 this exited and let
                         // systemd start a new process: on O1 the store changes
@@ -503,51 +551,61 @@ pub(crate) fn handle_swarm_serve(
                         // about eight seconds each time (135 restarts by the
                         // afternoon of 2026-11-22) and whatever arrived in
                         // that gap, or sat unread in the subscription buffer
-                        // at exit, got no answer.
+                        // at exit, got no answer. Then it loaded on this
+                        // thread, and requests waited out the load instead.
+                        // Now only the preparation runs here (encoder
+                        // selection, which writes the environment and so must
+                        // not run beside this thread); the load itself runs on
+                        // its own thread and is swapped in above.
                         sd_notify("WATCHDOG=1");
                         sys.flush_reactivation();
-                        match crate::reload_system(cfg) {
-                            Ok(mut fresh) => {
-                                if let Some(hrm) = fresh
-                                    .engine
-                                    .store
-                                    .as_any_mut()
-                                    .downcast_mut::<kannaka_memory::hrm_store::HrmStore>()
-                                {
-                                    hrm.set_readonly(true);
-                                }
-                                *sys = fresh;
-                                hrm_loaded_mtime = Some(current);
-                                hrm_pending = None;
-                                reload = false;
-                                eprintln!(
-                                    "[swarm serve] HRM changed on disk and settled — reloaded in place, {} memories",
-                                    sys.engine.store.count()
-                                );
-                            }
+                        let started = crate::prepare_reload(cfg).and_then(|load| {
+                            reloader
+                                .start(current, move || {
+                                    let mut fresh = load()?;
+                                    if let Some(hrm) = fresh
+                                        .engine
+                                        .store
+                                        .as_any_mut()
+                                        .downcast_mut::<kannaka_memory::hrm_store::HrmStore>()
+                                    {
+                                        hrm.set_readonly(true);
+                                    }
+                                    Ok(Box::new(fresh))
+                                })
+                                .map_err(|e| format!("could not start the load thread: {e}"))
+                        });
+                        match started {
+                            // `Ok(false)` cannot happen: no load is in flight
+                            // (checked above). Were it to, the one in flight
+                            // is the reload.
+                            Ok(_) => {}
                             Err(e) => {
                                 eprintln!("[swarm serve] in-place reload failed ({e}) — falling back to a restart");
+                                restart_to_reload = true;
                             }
                         }
                         sd_notify("WATCHDOG=1");
                         last_watchdog = std::time::Instant::now();
-                    }
-                    if reload {
-                        eprintln!(
-                            "[swarm serve] HRM changed on disk and settled — restarting to serve the fresh mind (#563)"
-                        );
-                        sd_notify("STOPPING=1");
-                        // A deliberate reload, so it exits SUCCESS. Every fleet unit
-                        // is `Restart=always`, which restarts on any status — but
-                        // status 1 made systemd record each reload as
-                        // "Failed with result 'exit-code'", so a server reloading
-                        // on the writer's save cadence (~every 4 min on O1) read as
-                        // a crashloop: 44 "failures" in three hours that were all
-                        // this line. Real errors elsewhere in this handler keep 1.
-                        process::exit(0);
+                    } else if reload {
+                        restart_to_reload = true;
                     }
                 }
             }
+        }
+        if restart_to_reload {
+            eprintln!(
+                "[swarm serve] HRM changed on disk and settled — restarting to serve the fresh mind (#563)"
+            );
+            sd_notify("STOPPING=1");
+            // A deliberate reload, so it exits SUCCESS. Every fleet unit
+            // is `Restart=always`, which restarts on any status — but
+            // status 1 made systemd record each reload as
+            // "Failed with result 'exit-code'", so a server reloading
+            // on the writer's save cadence (~every 4 min on O1) read as
+            // a crashloop: 44 "failures" in three hours that were all
+            // this line. Real errors elsewhere in this handler keep 1.
+            process::exit(0);
         }
         // Round-robin: try directed first, then broadcast. Timeout means
         // "nothing right now — poll the next subject"; Closed means the
@@ -2995,6 +3053,38 @@ fn freshness_decision(
     }
 }
 
+/// Replace the system `swarm serve` answers from with one loaded in the
+/// background. Called between two requests.
+///
+/// Recalls answered from the old store while the new one was loading bumped
+/// recall counts the new one has not seen (it read the sidecar before they
+/// happened). So the old store writes its counts to the sidecar first, and the
+/// new one reads the sidecar again: it starts with the counts a load at this
+/// instant would have read. Everything else the old system held only in
+/// memory is dropped with it, as it was when the reload ran on this thread.
+///
+/// The new store is made read-only before it serves anything, like the one
+/// it replaces (single-writer policy; the loader already did this, and doing
+/// it here keeps the rule next to the swap).
+#[cfg(feature = "nats")]
+fn swap_in_reloaded(
+    sys: &mut kannaka_memory::openclaw::KannakaMemorySystem,
+    fresh: Box<kannaka_memory::openclaw::KannakaMemorySystem>,
+) {
+    sys.flush_reactivation();
+    let mut fresh = *fresh;
+    if let Some(hrm) = fresh
+        .engine
+        .store
+        .as_any_mut()
+        .downcast_mut::<kannaka_memory::hrm_store::HrmStore>()
+    {
+        hrm.set_readonly(true);
+        hrm.refresh_reactivation();
+    }
+    *sys = fresh;
+}
+
 /// Minimal sd_notify(3) — one datagram to $NOTIFY_SOCKET. Zero dependencies
 /// (musl-static friendly); silently a no-op when the socket is unset (dev
 /// shells) or on non-unix targets.
@@ -3159,8 +3249,83 @@ mod ask_watchdog_tests {
 
 #[cfg(all(test, feature = "nats"))]
 mod serve_hardness_tests {
-    use super::freshness_decision;
+    use super::{freshness_decision, swap_in_reloaded};
+    use kannaka_memory::hrm_store::HrmStore;
+    use kannaka_memory::openclaw::KannakaMemorySystem;
+    use kannaka_memory::{Codebook, EncodingPipeline, SimpleHashEncoder};
     use std::time::{Duration, Instant, SystemTime};
+
+    fn pipeline() -> EncodingPipeline {
+        EncodingPipeline::new(
+            Box::new(SimpleHashEncoder::new(384, 42)),
+            Codebook::new(384, kannaka_memory::WAVEFRONT_DIM, 42),
+        )
+    }
+
+    /// A system over the store in `dir`, as a process opening it would build
+    /// one. Never publishes.
+    fn open(dir: &std::path::Path) -> KannakaMemorySystem {
+        let hrm = dir.join("kannaka.hrm");
+        let store = if hrm.exists() {
+            HrmStore::load(pipeline(), hrm).unwrap()
+        } else {
+            HrmStore::new(pipeline(), hrm)
+        };
+        let mut sys =
+            KannakaMemorySystem::init_with_store_and_pipeline(dir.to_path_buf(), Box::new(store), pipeline())
+                .unwrap();
+        sys.set_swarm_publish(false);
+        sys
+    }
+
+    fn read_only(mut sys: KannakaMemorySystem) -> KannakaMemorySystem {
+        sys.engine
+            .store
+            .as_any_mut()
+            .downcast_mut::<HrmStore>()
+            .expect("an HrmStore")
+            .set_readonly(true);
+        sys
+    }
+
+    /// The swap `swarm serve` makes when a background load finishes: the new
+    /// system replaces the old one, it is read-only, and a recall that was
+    /// counted on the old store while the new one was loading is not lost.
+    #[test]
+    fn the_swap_keeps_recall_counts_from_the_load_window_and_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let hrm = dir.path().join("kannaka.hrm");
+        let (first, second);
+        {
+            let mut writer = open(dir.path());
+            first = writer.remember("the harbor light is green").unwrap();
+            second = writer.remember("trail seven floods in april").unwrap();
+        }
+        assert!(hrm.exists(), "the writer saved nothing");
+
+        // The store being served, and the one a background load produced
+        // (the loader makes it read-only before handing it over).
+        let mut serving = read_only(open(dir.path()));
+        let fresh = read_only(open(dir.path()));
+        let count = |sys: &KannakaMemorySystem, id: &uuid::Uuid| {
+            sys.engine.store.get(id).unwrap().expect("the memory is in the store").retrieval_count
+        };
+        assert_eq!((count(&fresh, &first), count(&fresh, &second)), (0, 0));
+
+        // While that load ran, the old store answered recalls that hit `first`.
+        serving.engine.store.get_mut(&first).unwrap().unwrap().retrieval_count = 3;
+
+        swap_in_reloaded(&mut serving, Box::new(fresh));
+
+        assert_eq!(count(&serving, &first), 3, "a recall counted during the load was lost in the swap");
+        assert_eq!(count(&serving, &second), 0);
+
+        // Read-only: nothing the swapped-in system does reaches the `.hrm`.
+        let before = std::fs::read(&hrm).unwrap();
+        let _ = serving.remember("this must never reach the file");
+        drop(serving);
+        assert_eq!(std::fs::read(&hrm).unwrap(), before, "the swapped-in store wrote the .hrm");
+    }
 
     #[test]
     fn freshness_transitions() {
