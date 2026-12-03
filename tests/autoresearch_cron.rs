@@ -640,6 +640,8 @@ fn a_kept_change_that_cannot_be_pushed_fails_loudly_and_is_not_measured_twice() 
 
     // The next run picks the same slot. It must not measure it again.
     let _ = fs::remove_file(&counter);
+    // The kept commit touched the source; in production the reset undoes it. Here the stub binary must not look stale.
+    touch_binary_now(&s);
     let again = run(&s, &[("OODA_SLOT", "4")]);
     let log = s.log();
     let _ = fs::remove_dir_all(&dir);
