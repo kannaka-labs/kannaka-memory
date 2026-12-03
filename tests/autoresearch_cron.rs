@@ -593,6 +593,75 @@ fn a_knob_that_moves_the_fitness_is_not_flagged_inert() {
     assert_eq!(code, 0, "the cycle completes\n{log}");
 }
 
+/// A research stub whose fitness FALLS with every run, so the hypothesis arm
+/// always beats the baseline and the cycle reaches KEEP.
+fn improving_research(counter: &Path) -> String {
+    format!(
+        "#!/bin/sh\nn=$(cat {c} 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > {c}\necho \"fitness:              0.$((9-n))00000\"\n",
+        c = counter.display()
+    )
+}
+
+/// The weekly L5 run kept the same change on ten Sundays running and pushed it
+/// on none of them: `git push ... | tail -3` took tail's exit status, the log
+/// said `status=keep`, and the next run's reset undid the change so it could
+/// win again. A kept change that does not reach origin must fail the run, keep
+/// its patch, and refuse to be measured again until somebody lands it.
+#[test]
+fn a_kept_change_that_cannot_be_pushed_fails_loudly_and_is_not_measured_twice() {
+    let dir = std::env::temp_dir().join(format!(
+        "autoresearch-keep-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let counter = dir.join("ctr");
+    // The scratch repo has no `origin`, so the push fails as it does on a host
+    // with no credentials.
+    let s = scratch(&improving_research(&counter), 0);
+
+    let code = run(&s, &[("OODA_SLOT", "4")]);
+    let log = s.log();
+    assert!(log.contains("KEPT BUT NOT PUSHED"), "a failed push must be named:\n{log}");
+    assert!(log.contains("status=keep-unpushed"), "and must not be logged as a keep:\n{log}");
+    assert_eq!(code, 2, "a result that did not reach origin fails the run\n{log}");
+    let kept = s.logs().join("autoresearch-kept");
+    let patches: Vec<_> = fs::read_dir(&kept)
+        .expect("autoresearch-kept")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "patch"))
+        .collect();
+    assert_eq!(patches.len(), 1, "the kept change survives as one patch");
+    let patch = fs::read_to_string(patches[0].path()).unwrap();
+    assert!(patch.contains("destructive_penalty"), "and it is the change that was kept:\n{patch}");
+
+    // The next run picks the same slot. It must not measure it again.
+    let _ = fs::remove_file(&counter);
+    let again = run(&s, &[("OODA_SLOT", "4")]);
+    let log = s.log();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(log.contains("WAITING TO BE LANDED"), "the second run says what it is waiting on:\n{log}");
+    assert!(!counter.exists(), "and runs no experiment at all, not even the baseline hypothesis arm");
+    assert_eq!(again, 2, "and fails until the change is landed\n{log}");
+}
+
+/// `date +%j` and `date +%V` are zero-padded. `$((008 % 7))` is a bash error
+/// ("value too great for base"), which under `set -u` without `set -e` left
+/// the case with no match and PARAM unset. Every slot must be reachable by
+/// number, and a weekly run must not land on one slot for ever.
+#[test]
+fn the_rotation_reads_zero_padded_dates_as_decimal_and_moves_week_to_week() {
+    let script = fs::read_to_string(SCRIPT).expect("autoresearch-cron.sh");
+    assert!(
+        script.contains("(10#$DAY + 10#$WEEK) % 7"),
+        "the slot must be decimal day-of-year plus week-of-year"
+    );
+    assert!(!script.contains("$((DAY % 7))"), "day-of-year alone repeats for a weekly job");
+}
+
 #[test]
 fn a_fresh_binary_runs_the_baseline_without_compiling() {
     let s = scratch(GOOD_RESEARCH, 0);
