@@ -289,6 +289,25 @@ pub(crate) fn handle_swarm_serve(
             ),
         }
     }
+    // KANNAKA_ASK_JOURNAL: opt-in short-term journal of this node's own
+    // answers, shown back with each ask. A file of its own; the store is not
+    // touched. `None` costs nothing on the ask path.
+    let ask_journal = kannaka_memory::ask_journal::AskJournal::from_env();
+    if let Some(j) = &ask_journal {
+        eprintln!(
+            "[swarm serve] ask journal: {} ({}; keeps {} days; holds askers' questions, stays local)",
+            j.path().display(),
+            kannaka_memory::ask_journal::ENV,
+            j.days()
+        );
+        match j.notice() {
+            Some(n) => eprintln!("[swarm serve] ask journal notice, appended to every journalled reply: {n}"),
+            None => eprintln!(
+                "[swarm serve] ask journal: NO asker notice ({} unset); askers are not told their questions are kept and may be shown to the model during later asks",
+                kannaka_memory::ask_journal::NOTICE_ENV
+            ),
+        }
+    }
     if llm_ok {
         eprintln!(
             "[swarm serve] rate limit: {}/requester/hour, {}/hour total (KANNAKA_SERVE_ASKS_PER_HOUR, KANNAKA_SERVE_ASKS_PER_HOUR_TOTAL)",
@@ -626,6 +645,7 @@ pub(crate) fn handle_swarm_serve(
                         &nats_url,
                         &mut rate_limit,
                         ask_log.as_ref(),
+                        ask_journal.as_ref(),
                         prompt_arm,
                     );
                 }
@@ -652,6 +672,7 @@ pub(crate) fn handle_swarm_serve(
                         &nats_url,
                         &mut rate_limit,
                         ask_log.as_ref(),
+                        ask_journal.as_ref(),
                         prompt_arm,
                     );
                 }
@@ -944,6 +965,7 @@ fn _handle_serve_msg(
     nats_url: &str,
     rate_limit: &mut kannaka_memory::serve_guard::ServeRateLimiter,
     ask_log: Option<&kannaka_memory::ask_log::AskLog>,
+    ask_journal: Option<&kannaka_memory::ask_journal::AskJournal>,
     prompt_arm: Option<kannaka_memory::agent::PromptArm>,
 ) {
     let reply_to = match &msg.reply_to {
@@ -1160,16 +1182,25 @@ fn _handle_serve_msg(
     rate_limit.commit_global(now_secs);
 
     let started = std::time::Instant::now();
-    // `ask_remote` runs the wrapper each mode names (attention / no_recall /
-    // full scan without tools) with this run's prompt arm threaded into the
-    // system prompt; unset is baseline.
-    let result = kannaka_memory::agent::ask_remote(
+    // KANNAKA_ASK_JOURNAL: the recent exchanges that bear on this ask, from
+    // every asker, as their own prompt section. Read from the journal file
+    // only; in every mode, `no_recall` included, since it is not the store.
+    let journal_shown = ask_journal
+        .map(|j| j.select(text, chrono::Utc::now()))
+        .unwrap_or_default();
+    let journal_section = ask_journal.and_then(|j| j.prompt_section(&journal_shown));
+    // `ask_remote_with_journal` runs the wrapper each mode names (attention /
+    // no_recall / full scan without tools) with this run's prompt arm threaded
+    // into the system prompt; unset is baseline. No journal section is the
+    // plain `ask_remote`.
+    let result = kannaka_memory::agent::ask_remote_with_journal(
         sys,
         cfg,
         text,
         mode,
         recall_q,
         prompt_arm.unwrap_or(kannaka_memory::agent::PromptArm::Baseline),
+        journal_section.as_deref(),
     );
     // The hop budget covers the ANSWER, not the reply write-back: past this
     // point nothing can hire another node on this ask's behalf.
@@ -1182,8 +1213,14 @@ fn _handle_serve_msg(
     // set a notice, the asker is told in the reply itself. An old client reads
     // only `text`, so the line goes there; `notice` repeats it for a client
     // that wants to show it apart. A failed ask carries none.
-    let notice = ask_log.and_then(|log| log.notice());
-    let reply = match &result {
+    // KANNAKA_ASK_JOURNAL_NOTICE rides the same way when the journal is on;
+    // two identical texts are sent once.
+    let notice = kannaka_memory::ask_journal::combined_notice(
+        ask_log.and_then(|log| log.notice()),
+        ask_journal.and_then(|j| j.notice()),
+    );
+    let notice = notice.as_deref();
+    let mut reply = match &result {
         Ok(r) => {
             let mut reply = serde_json::json!({
                 "from": serve_agent_id,
@@ -1201,6 +1238,11 @@ fn _handle_serve_msg(
             "mode_used": mode.mode_used_name(),
         }),
     };
+    // Additive, and present only when the journal is on: how many journal
+    // exchanges the prompt carried for this ask (0 is a real answer).
+    if ask_journal.is_some() {
+        reply["journal_shown"] = serde_json::json!(journal_shown.len());
+    }
 
     // Heavy ask calls take 3–5 min. The original NATS connection has been
     // idle that whole time and the server typically closes it on PING
@@ -1228,6 +1270,22 @@ fn _handle_serve_msg(
     };
     if reply_ok {
         eprintln!("[swarm serve] replied on {reply_to}");
+    }
+
+    // KANNAKA_ASK_JOURNAL: keep the exchange so a later ask can be shown it.
+    // Only an answer that went out is something she said on the bus: a failed
+    // ask, a blank answer or an undelivered reply is not journalled. After the
+    // reply, so the file write never delays the caller.
+    if let Some(j) = ask_journal {
+        if reply_ok {
+            j.record(
+                from,
+                text,
+                result.as_ref().ok().map(|r| r.text.as_str()),
+                mode.mode_used_name(),
+                chrono::Utc::now(),
+            );
+        }
     }
 
     // KANNAKA_ASK_LOG: record what the model was shown and what it said, with

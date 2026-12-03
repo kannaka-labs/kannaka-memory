@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### `KANNAKA_ASK_JOURNAL`: `swarm serve` keeps a short-term journal of what it said and is shown it with each ask
+
+A served answer was written nowhere, so an hour later the node did not know what it had said. Opt-in and off by default. Set `KANNAKA_ASK_JOURNAL=<path>` and `kannaka swarm serve` appends one JSON line per answered ask to that file (`ts`, `from`, `question`, `answer`, `mode_used`) and, before each new ask, reads it back and puts the exchanges that bear on the question into the system prompt as a section of their own, after the recalled memories. The section says what it is: her own recent words on the bus, not yet in the memory store. It is carried in all three ask modes, `no_recall` included, since the journal is not the store.
+
+- **Selection** uses no model and no embedding. The 3 newest exchanges are always shown; older ones are added by how many words of the new question they share (short and common words ignored), best first, to at most 8 exchanges and 6,000 characters, oldest first in the prompt. Exchanges from every asker are eligible.
+- **Retention**: `KANNAKA_ASK_JOURNAL_DAYS`, default 7. Anything that is not a whole number from 1 to 3650 is 7; 0 is not "forever". Older rows are never shown and are removed on the first append after the oldest row ages out (temp file, then rename).
+- **Notice**: `KANNAKA_ASK_JOURNAL_NOTICE=<text>` is appended to every journalled reply and repeated in the reply's `notice` field, as `KANNAKA_ASK_LOG_NOTICE` is. With both set, both are sent, once if the texts are identical. `swarm serve` says at startup when the journal is on with no notice.
+- **Reply**: gains `journal_shown: <n>`, the number of journal exchanges the prompt carried, only when the journal is on.
+- **Stored text**: question and answer are cut at 4,000 characters each with a marker. The file is created `0600` on unix and is never published to NATS. Nothing is written to the memory store; the serve process stays read-only toward it.
+
+A failed ask, a blank answer or a reply that could not be delivered is not journalled. `kannaka ask` (the CLI path) neither reads nor writes the journal. The journal and the ask log are independent; either works with the other off. With `KANNAKA_ASK_JOURNAL` unset the ask path, the prompt and the reply are as before.
+
+Known limits. The journal is per host: two nodes serving the same identity each see only their own answers. One asker's question can be shown to the model while it answers another asker, and the model may repeat it; the notice is how askers are told. Stored questions are flattened to one line and answer lines are indented in the prompt so stored text cannot pass for a journal row, but the text itself is still read by the model. Two serve processes writing one file can lose a row to each other's retention rewrite. Checked by unit tests of the module and of the prompt assembly; the serve handler itself has no test and nothing here was run against a live broker or model.
+
 ## [0.17.6] — 2026-12-03
 
 Three speed changes with identical results: recall reuses one Gram matrix (#1200), `swarm serve` loads a changed store in one pass on a second thread (#1201), and `clusters` computes only what it prints (#1202).

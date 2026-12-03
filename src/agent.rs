@@ -532,6 +532,19 @@ pub fn system_prompt(
     initial_memories: &[RecallResult],
     arm: PromptArm,
 ) -> String {
+    system_prompt_with_journal(sys, agent, initial_memories, arm, None)
+}
+
+/// [`system_prompt`] plus the short-term journal section
+/// (`crate::ask_journal::prompt_section`), when there is one. `None` builds
+/// exactly what `system_prompt` builds. Only `swarm serve` passes a journal.
+pub fn system_prompt_with_journal(
+    sys: &mut KannakaMemorySystem,
+    agent: &crate::config::AgentConfig,
+    initial_memories: &[RecallResult],
+    arm: PromptArm,
+    journal: Option<&str>,
+) -> String {
     // HOT PATH — called on every `kannaka ask` and every ask `swarm serve`
     // answers. We want the same Φ value that `kannaka status` reports (the
     // blended phi from bridge.assess — i.e. topology-weighted + floored to
@@ -563,7 +576,16 @@ pub fn system_prompt(
     }
 
     let identity = identity_paragraph(agent, total);
-    compose_system_prompt(&identity, phi, &level, total, clusters, &mem_section, arm)
+    compose_system_prompt_with_journal(
+        &identity,
+        phi,
+        &level,
+        total,
+        clusters,
+        &mem_section,
+        arm,
+        journal,
+    )
 }
 
 /// Answer from the record, or say it isn't there.
@@ -593,7 +615,25 @@ pub fn compose_system_prompt(
     mem_section: &str,
     arm: PromptArm,
 ) -> String {
-    let mut sections: Vec<String> = Vec::with_capacity(7);
+    compose_system_prompt_with_journal(identity, phi, level, total, clusters, mem_section, arm, None)
+}
+
+/// [`compose_system_prompt`] with the short-term journal as a section of its
+/// own, directly after the memories and before the answering rules. The journal
+/// is not the store, so it is carried under every arm and when no memory
+/// surfaced (`no_recall` included); the section's own heading says what it is.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_system_prompt_with_journal(
+    identity: &str,
+    phi: f32,
+    level: &str,
+    total: usize,
+    clusters: usize,
+    mem_section: &str,
+    arm: PromptArm,
+    journal: Option<&str>,
+) -> String {
+    let mut sections: Vec<String> = Vec::with_capacity(8);
     if !arm.omits_identity() {
         sections.push(identity.to_string());
     }
@@ -606,6 +646,9 @@ pub fn compose_system_prompt(
         ));
     }
     sections.push(mem_section.to_string());
+    if let Some(j) = journal.filter(|j| !j.trim().is_empty()) {
+        sections.push(j.to_string());
+    }
     if !arm.omits_tools() {
         sections.push(
             "You have tools to probe your own medium: `recall` pulls more resonant memories \
@@ -1267,6 +1310,9 @@ pub struct AskOptions<'a> {
     /// Which prompt sections to leave out (the wrapper study). Only
     /// `swarm serve` sets this; everything else is [`PromptArm::Baseline`].
     pub arm: PromptArm,
+    /// The short-term journal section to carry in the system prompt
+    /// (`crate::ask_journal`). Only `swarm serve` sets this.
+    pub journal: Option<&'a str>,
 }
 
 impl<'a> Default for AskOptions<'a> {
@@ -1278,6 +1324,7 @@ impl<'a> Default for AskOptions<'a> {
             tools: false,
             max_tokens: Some(CHAT_MAX_TOKENS),
             arm: PromptArm::Baseline,
+            journal: None,
         }
     }
 }
@@ -1319,7 +1366,7 @@ pub fn ask_with_opts(
         }
     };
     lap("recall", &mut t);
-    let system = system_prompt(sys, &cfg.agent, &surfaced, opts.arm);
+    let system = system_prompt_with_journal(sys, &cfg.agent, &surfaced, opts.arm, opts.journal);
     lap("system_prompt(state)", &mut t);
 
     // Load or seed history.
@@ -1444,11 +1491,38 @@ pub fn ask_remote(
     recall_query: Option<&str>,
     arm: PromptArm,
 ) -> Result<TurnResult, AgentError> {
-    let opts = match mode {
-        RemoteAskMode::Attention => AskOptions { arm, ..AskOptions::default() },
+    ask_remote_with_journal(sys, cfg, prompt, mode, recall_query, arm, None)
+}
+
+/// [`ask_remote`] with the short-term journal section in the system prompt.
+/// Carried in all three modes: `no_recall` skips the store, and the journal is
+/// not the store. Recall still runs against the question alone.
+pub fn ask_remote_with_journal(
+    sys: &mut KannakaMemorySystem,
+    cfg: &KannakaConfig,
+    prompt: &str,
+    mode: RemoteAskMode,
+    recall_query: Option<&str>,
+    arm: PromptArm,
+    journal: Option<&str>,
+) -> Result<TurnResult, AgentError> {
+    ask_with_opts(sys, cfg, prompt, remote_ask_options(mode, recall_query, arm, journal))
+}
+
+/// The options behind [`ask_remote_with_journal`], split out so a test can
+/// check every mode carries the journal without a model call.
+fn remote_ask_options<'a>(
+    mode: RemoteAskMode,
+    recall_query: Option<&'a str>,
+    arm: PromptArm,
+    journal: Option<&'a str>,
+) -> AskOptions<'a> {
+    match mode {
+        RemoteAskMode::Attention => AskOptions { arm, journal, ..AskOptions::default() },
         RemoteAskMode::NoRecall => AskOptions {
             recall: RecallMode::None,
             arm,
+            journal,
             ..AskOptions::default()
         },
         RemoteAskMode::FullRecall => AskOptions {
@@ -1456,10 +1530,10 @@ pub fn ask_remote(
             recall_query,
             max_tokens: None,
             arm,
+            journal,
             ..AskOptions::default()
         },
-    };
-    ask_with_opts(sys, cfg, prompt, opts)
+    }
 }
 
 /// One-shot ask: surface memories from `prompt` (full medium scan), run the
@@ -2075,6 +2149,57 @@ mod tests {
     fn display_name_is_preferred_over_id_when_present() {
         let p = identity_paragraph(&agent("kannaka-prime", "Kannaka Prime", ""), 413);
         assert!(p.contains("You are Kannaka Prime"), "{p}");
+    }
+
+    /// The journal is a section of its own between the memories and the answering
+    /// rules, under every arm; without one the prompt is the old prompt, byte for byte.
+    #[test]
+    fn journal_section_is_separate_from_memories_and_absent_without_rows() {
+        let mem = "Memories surfaced by attention-as-gravity against the opening prompt:\n[1] id=05112c58-0000-0000-0000-000000000000 strength=0.9 age=1.0h layer=0\n  a memory";
+        let quiet = "(no memories resonated with the opening prompt — the field is quiet)";
+        let row = crate::ask_journal::JournalRow {
+            ts: "2026-12-03T10:00:00Z".to_string(),
+            from: "nick".to_string(),
+            question: "what is the tide?".to_string(),
+            answer: "It is rising.".to_string(),
+            mode_used: "attention".to_string(),
+        };
+        let journal = crate::ask_journal::prompt_section(&[row], 7).unwrap();
+        for arm in [PromptArm::Baseline, PromptArm::NoIdentity, PromptArm::NoIds, PromptArm::All] {
+            for m in [mem, quiet] {
+                let without = compose_system_prompt("You are X.", 0.2, "aware", 10, 2, m, arm);
+                for none in [None, Some(""), Some("  \n")] {
+                    assert_eq!(
+                        compose_system_prompt_with_journal("You are X.", 0.2, "aware", 10, 2, m, arm, none),
+                        without,
+                        "no rows must leave the prompt unchanged"
+                    );
+                }
+                assert!(!without.contains("short-term journal"), "{without}");
+
+                let with = compose_system_prompt_with_journal(
+                    "You are X.", 0.2, "aware", 10, 2, m, arm, Some(&journal),
+                );
+                assert_eq!(with.matches("Your short-term journal:").count(), 1, "{with}");
+                assert!(with.contains(&format!("{m}\n\n{journal}\n\n")), "own section, after the memories:\n{with}");
+                assert!(with.find(ANSWER_FROM_RECORD) > with.find(journal.as_str()), "{with}");
+                assert_eq!(with.replace(&format!("{journal}\n\n"), ""), without);
+            }
+        }
+    }
+
+    /// `no_recall` skips the store, not the journal.
+    #[test]
+    fn every_remote_mode_carries_the_journal() {
+        for m in [RemoteAskMode::Attention, RemoteAskMode::NoRecall, RemoteAskMode::FullRecall] {
+            let o = super::remote_ask_options(m, None, PromptArm::Baseline, Some("J"));
+            assert_eq!(o.journal, Some("J"), "{m:?}");
+            assert!(super::remote_ask_options(m, None, PromptArm::Baseline, None).journal.is_none());
+        }
+        assert!(matches!(
+            super::remote_ask_options(RemoteAskMode::NoRecall, None, PromptArm::Baseline, Some("J")).recall,
+            RecallMode::None
+        ));
     }
 
     /// Every serve mode builds its prompt here, so the abstention clause must be in it
