@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.17.6] — 2026-12-03
+
+Three speed changes with identical results: recall reuses one Gram matrix (#1200), `swarm serve` loads a changed store in one pass on a second thread (#1201), and `clusters` computes only what it prints (#1202).
+
+### Recall memoizes the Gram matrix (#1200)
+
+A served recall with observation computed the full N×N Gram of the wavefronts twice. The Gram is now kept inside `WavefrontStore` until a row changes; the row tensor is private and its only mutable door empties the cache. The coherence expansion computes only the cells it reads.
+
+Measured on a release build, 2,890 rows at dim 10,000, 8 threads: recall with observation 4.6 s before, 3.1 s on the first recall after a write, about 1.2 s after that. Results are compared bit for bit against the uncached path in eight tests. Known limits: each write costs one Gram on the next recall, and a chiral store's own coherence code is not sped up. Not measured on the one-core production host.
+
+### `swarm serve` reloads on a second thread (#1201)
+
+The store file is read once (digest and parse in the same pass, bulk little-endian conversion, flat medium sized once). When the file changes, the load runs on a second thread; requests are answered from the store in memory and the fresh one is swapped in between two requests. One load at a time; an older load never replaces a newer one; a failed or stuck load falls back to exit-and-restart as before.
+
+Measured on a synthetic 2 × 2,890 × 10,000 store: full load 937 ms before, 535 ms after. Old and new loaders are compared field by field, floats by bits, including every truncation and single-byte change of a small file. Not done: skipping the reload for a pure append (the format cannot prove one) and multiplexing the four subscription waits. Not checked against a live broker.
+
+### `clusters` computes only the cluster report (#1202)
+
+`clusters` ran a full `observe()`, including an assess and four other N×N Grams it printed nothing from, and compared every pair of memories with a scalar cosine. It now computes the cluster report alone; the pair scan screens with a block matrix product and rechecks any pair near a threshold with the original expression; the oversized-component split reuses the graph's edges.
+
+Measured single-threaded on a synthetic store of 2,890 memories: 396.5 s before, 5.7 s after, same JSON. Side effect: `clusters` no longer refreshes `kannaka.metrics.json` or loads the embedder. Every other caller of `find_synchronized_clusters` gets the faster scan.
+
 ## [0.17.5] — 2026-11-28
 
 One fix: `swarm join` keeps sending its phase beacon while it runs an assess or a snapshot (#1198).
