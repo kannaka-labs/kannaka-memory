@@ -40,7 +40,10 @@ fn experiment_params() -> Params {
         phase_alignment_threshold: PI / 3.0,
         prune_threshold: 0.095,
         constructive_boost: 0.45,
-        destructive_penalty: 0.35,
+        // 0.35 -> 0.40 on 2026-12-03. The weekly L5 cron measured this same move on ten Sundays running
+        // (2026-09-27 to 2026-11-29, five runs an arm): L5 fitness better by 0.040 to 0.059 every time, L4 better
+        // by 0.003. It was kept each time and never landed, because the cron could not push.
+        destructive_penalty: 0.40,
 
         // Kuramoto synchronization. Values updated 2026-06-05 to match the
         // (previously hard-coded) operating point inside stage_sync. Changing

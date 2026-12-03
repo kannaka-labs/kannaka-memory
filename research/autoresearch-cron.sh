@@ -212,38 +212,22 @@ STALE_FILES=$(research_binary_is_stale) && {
 }
 
 # â”€â”€ Baseline â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-echo "--- baseline ---"
-BASELINE_SUM=0
-BASELINE_RUNS=0
-BASELINE_VALUES=""
-for i in $(seq 1 "$RUNS"); do
-    RESULT=$(run_research)
-    if [[ -n "$RESULT" ]]; then
-        BASELINE_SUM=$(echo "$BASELINE_SUM + $RESULT" | bc -l)
-        BASELINE_RUNS=$((BASELINE_RUNS + 1))
-        BASELINE_VALUES="$BASELINE_VALUES $RESULT"
-        echo "  run $i fitness=$RESULT"
-    else
-        echo "  run $i FAILED (no fitness line)"
-        explain_failed_run
-    fi
-done
-
-if (( BASELINE_RUNS == 0 )); then
-    echo "all baseline runs failed; aborting"
-    exit 1
-fi
-
-BASELINE_AVG=$(echo "scale=6; $BASELINE_SUM / $BASELINE_RUNS" | bc -l)
-echo "baseline avg=$BASELINE_AVG runs=$BASELINE_RUNS"
-
+# Chosen BEFORE the baseline, so a hypothesis that is only waiting to be landed
+# costs no runs at all.
 # â”€â”€ Hypothesis rotation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # A different knob each night; the autoresearch protocol prefers single-
 # variable moves. Rotation keyed on day-of-year so adjacent nights don't
 # repeat. Heavy-hitting changes (chain redesign, encoder tweaks) need the
 # interactive sub-agent â€” this cron only nudges existing knobs.
+#
+# The slot is day-of-year PLUS week-of-year. Day-of-year alone gives a weekly
+# job the same slot every time it runs: the Sunday L5 run tested slot 4 and
+# nothing else from 2026-09-27 to 2026-11-29. `10#` because `date +%j` and
+# `date +%V` are zero-padded, and bash reads 008 and 09 as bad octal.
 DAY=$(date +%j)
-case $((DAY % 7)) in
+WEEK=$(date +%V)
+SLOT="${OODA_SLOT:-$(( (10#$DAY + 10#$WEEK) % 7 ))}"
+case "$SLOT" in
     # FROM must equal the value currently in experiment_params(), or the sed
     # below matches nothing and the cycle exits 0 on "param edit did not take".
     # This slot sat at FROM=20 after the value moved to 50 on 2026-06-05 (see
@@ -252,7 +236,7 @@ case $((DAY % 7)) in
     1) PARAM="kuramoto_threshold";    FROM=0.35;  TO=0.32 ;;
     2) PARAM="prune_threshold";       FROM=0.095; TO=0.105 ;;
     3) PARAM="constructive_boost";    FROM=0.45;  TO=0.50 ;;
-    4) PARAM="destructive_penalty";   FROM=0.35;  TO=0.40 ;;
+    4) PARAM="destructive_penalty";   FROM=0.40;  TO=0.45 ;;
     # Slots 5 and 6 used to hold chain_carry_strength and dream_gravity. Both
     # are DEAD KNOBS for this cron, because both levels it runs overwrite them
     # after cloning experiment_params():
@@ -278,6 +262,49 @@ case $((DAY % 7)) in
     5) PARAM="hallucination_amplitude"; FROM=0.7; TO=0.65 ;;
     6) PARAM="noise_floor";           FROM=0.18;  TO=0.16 ;;
 esac
+echo "--- slot $SLOT: $PARAM $FROM -> $TO ---"
+
+# A change this cron kept but could not push is not on origin, so the reset at
+# the top of the next run undoes it and the same hypothesis wins again. That
+# happened on ten Sundays running. Do not measure it an eleventh time: say that
+# it is waiting, and fail.
+KEPT_DIR="$LOG_DIR/autoresearch-kept"
+KEPT_LIST="$KEPT_DIR/UNPUSHED.tsv"
+KEPT_KEY="L$LEVEL $PARAM $FROM->$TO"
+if [[ -f "$KEPT_LIST" ]] && grep -qF "$(printf '\t%s\t' "$KEPT_KEY")" "$KEPT_LIST"; then
+    echo "WAITING TO BE LANDED: $KEPT_KEY was kept and could not be pushed:"
+    grep -F "$(printf '\t%s\t' "$KEPT_KEY")" "$KEPT_LIST" | tail -1
+    echo "Land the patch named above by pull request (then update this slot's FROM/TO), or"
+    echo "delete its line from $KEPT_LIST to measure it again."
+    echo "=== autoresearch end: $(date -Iseconds) status=keep-unpushed ==="
+    exit 2
+fi
+
+echo "--- baseline ---"
+BASELINE_SUM=0
+BASELINE_RUNS=0
+BASELINE_VALUES=""
+for i in $(seq 1 "$RUNS"); do
+    RESULT=$(run_research)
+    if [[ -n "$RESULT" ]]; then
+        BASELINE_SUM=$(echo "$BASELINE_SUM + $RESULT" | bc -l)
+        BASELINE_RUNS=$((BASELINE_RUNS + 1))
+        BASELINE_VALUES="$BASELINE_VALUES $RESULT"
+        echo "  run $i fitness=$RESULT"
+    else
+        echo "  run $i FAILED (no fitness line)"
+        explain_failed_run
+    fi
+done
+
+if (( BASELINE_RUNS == 0 )); then
+    echo "all baseline runs failed; aborting"
+    exit 1
+fi
+
+BASELINE_AVG=$(echo "scale=6; $BASELINE_SUM / $BASELINE_RUNS" | bc -l)
+echo "baseline avg=$BASELINE_AVG runs=$BASELINE_RUNS"
+
 echo "--- hypothesis: $PARAM $FROM -> $TO ---"
 
 # Tweak the param (single line in experiment_params()).
@@ -357,11 +384,28 @@ fi
 
 if (( $(echo "$DELTA <= $NEG_KEEP" | bc -l) )); then
     echo "KEEP â€” pushing $BRANCH to master"
+    # The patch is written BEFORE the push is tried, so a kept result survives
+    # the push failing and the next run's reset.
+    mkdir -p "$KEPT_DIR"
+    PATCH="$KEPT_DIR/$(date +%Y-%m-%d)-L$LEVEL-$PARAM.patch"
+    git format-patch -1 --stdout "$BRANCH" > "$PATCH"
     git checkout master
     git merge --ff-only "$BRANCH" 2>&1 | tail -3
-    git push origin master 2>&1 | tail -3
+    # The push's own exit status, not `tail`'s: `git push | tail` reported
+    # success for ten weeks of "could not read Username".
+    PUSH_OUT=$(git push origin master 2>&1); PUSH_RC=$?
+    echo "$PUSH_OUT" | tail -3
     git branch -D "$BRANCH" 2>/dev/null
-    STATUS="keep"
+    if (( PUSH_RC == 0 )); then
+        STATUS="keep"
+        rm -f "$PATCH"
+    else
+        STATUS="keep-unpushed"
+        printf '%s\t%s\t%s\tavg=%s base=%s\n' "$(date -Iseconds)" "$KEPT_KEY" "$PATCH" "$HYP_AVG" "$BASELINE_AVG" >> "$KEPT_LIST"
+        echo "KEPT BUT NOT PUSHED (git push exit $PUSH_RC). The change is NOT on origin and the"
+        echo "next run's reset will undo it. The patch is saved at $PATCH"
+        echo "and listed in $KEPT_LIST. Land it by pull request."
+    fi
 else
     echo "REVERT â€” Î” above keep threshold"
     git checkout master 2>&1 | tail -3
@@ -439,3 +483,6 @@ PY
 maybe_advance_level
 
 echo "=== autoresearch end: $(date -Iseconds) status=$STATUS ==="
+# A result that did not reach origin is a failed run, whatever it measured.
+[[ "$STATUS" == "keep-unpushed" ]] && exit 2
+exit 0
