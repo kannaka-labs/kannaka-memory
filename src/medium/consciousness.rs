@@ -542,7 +542,7 @@ impl Medium {
         }
         let mut acc = 0.0f32;
         for i in 0..n {
-            let row: Vec<f32> = self.store.wavefronts.row(i).to_vec();
+            let row: Vec<f32> = self.store.wavefronts().row(i).to_vec();
             let r = apply_rotation(&row);
             let g = apply_golden_scaling(&row);
             // Ξ·v = tanh(R(v))⊙G(v) − tanh(G(v))⊙R(v): the exact nonlinear
@@ -646,7 +646,7 @@ impl Medium {
     /// over ratio until that is decided.
     pub fn effective_dimensionality(&self) -> (f32, usize, f32) {
         let n = self.wavefront_count();
-        let nominal = self.store.wavefronts.ncols();
+        let nominal = self.store.wavefronts().ncols();
         if n < 2 { return (0.0, nominal, 0.0); }
 
         let Some(d_eff) = self.gram_participation_ratio() else {
@@ -1187,7 +1187,7 @@ impl Medium {
         // alignment. Coherence is computed per neighbor — exactly the values
         // the full coherence_matrix() row used to hold: cos(Δphase)·dot(h_i,h_j).
         let coherence_threshold = 0.3;
-        let observed_vec = self.store.wavefronts.row(idx).to_owned();
+        let observed_vec = self.store.wavefronts().row(idx).to_owned();
         let target_phase = self.store.phase[idx];
 
         for neighbor_idx in 0..self.wavefront_count() {
@@ -1197,7 +1197,7 @@ impl Medium {
 
             let dot_product: f32 = observed_vec
                 .iter()
-                .zip(self.store.wavefronts.row(neighbor_idx).iter())
+                .zip(self.store.wavefronts().row(neighbor_idx).iter())
                 .map(|(a, b)| a * b)
                 .sum();
             let phase_coherence = (target_phase - self.store.phase[neighbor_idx]).cos();
@@ -1243,7 +1243,7 @@ impl Medium {
         };
 
         for i in 0..self.wavefront_count() {
-            let existing_vector = self.store.wavefronts.row(i);
+            let existing_vector = self.store.wavefronts().row(i);
 
             let dot_product: f32 = existing_vector
                 .iter()
