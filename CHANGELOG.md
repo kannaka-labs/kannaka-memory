@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.17.7] — 2026-12-03
+
+`swarm serve` can keep a short-term journal of its own answers and be shown it with each ask (#1206, off by default). The L5 research cron no longer loses a kept change it cannot push (#1204).
 
 ### `KANNAKA_ASK_JOURNAL`: `swarm serve` keeps a short-term journal of what it said and is shown it with each ask
 
