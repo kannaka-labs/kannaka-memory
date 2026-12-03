@@ -2407,6 +2407,17 @@ fn build_l5_engine(
     params: &Params,
     dim: usize,
 ) -> ResonanceEngine {
+    build_l5_engine_aged(corpus, params, dim, L5_BASE_CORPUS_AGE_DAYS)
+}
+
+/// As `build_l5_engine`, with the corpus's age stated. Corpus B is NEW material in the transfer test: the
+/// primed pass inserts it fresh on top of A, so the naive pass it is compared with must take it fresh too.
+fn build_l5_engine_aged(
+    corpus: &[(Vec<f32>, String, &'static str, f32)],
+    params: &Params,
+    dim: usize,
+    age_days: i64,
+) -> ResonanceEngine {
     let store = Box::new(TestMedium::new());
     let encoder = Box::new(SimpleHashEncoder::new(dim, params.encoder_seed));
     let codebook = Codebook::new(dim, dim, params.encoder_seed);
@@ -2440,10 +2451,20 @@ fn build_l5_engine(
         if *category == "l4_noise" {
             mem.amplitude = 0.15;
         }
+        // The base corpus is the store as it stood before the session: old memories. Since #955 a memory is
+        // "established" (spared destructive dampening) only when it is strong AND at least 7 days old, and a
+        // harness memory made a moment ago is neither old nor, therefore, ever protected. That alone took L5
+        // fitness from 0.02 to 0.48 (bisected 2026-12-03 to 6907d04). Online injections stay new, as they are
+        // in life, so the benchmark measures the rule production runs.
+        mem.created_at = chrono::Utc::now() - chrono::Duration::days(age_days);
         engine.store.insert(mem).expect("insert failed");
     }
     engine
 }
+
+/// How old the L5 base corpus is taken to be. Well past the 7-day floor of
+/// `consolidation::ESTABLISHED_MIN_AGE_DAYS`, so the result does not hinge on that default.
+const L5_BASE_CORPUS_AGE_DAYS: i64 = 30;
 
 // ============================================================================
 // LEVEL 5: FREQUENCY DECAY + TEMPORAL SEPARATION (cycle L5.4)
@@ -2458,6 +2479,16 @@ fn build_l5_engine(
 ///
 /// This creates the biological pattern: important/attended memories stay in
 /// the attention band, unimportant ones sink to storage.
+/// Advance the harness's clock by one day: age is read from `created_at`, so move it back.
+fn age_one_day(engine: &mut ResonanceEngine) {
+    let ids: Vec<uuid::Uuid> = engine.store.all_memories().unwrap_or_default().iter().map(|m| m.id).collect();
+    for id in ids {
+        if let Ok(Some(mem)) = engine.store.get_mut(&id) {
+            mem.created_at -= chrono::Duration::days(1);
+        }
+    }
+}
+
 fn apply_freq_decay(engine: &mut ResonanceEngine) {
     let all = engine.store.all_memories().unwrap_or_default();
     if all.is_empty() {
@@ -3346,6 +3377,9 @@ fn run_l5_dream_chain(
         // Apply frequency decay (L5.4) — high-amp memories keep freq,
         // low-amp memories decay toward storage band
         apply_freq_decay(engine);
+        // One dream cycle is one night: every memory is a day older afterwards. Without a clock a memory
+        // injected mid-session could never reach the age at which strength counts as established (#955).
+        age_one_day(engine);
 
         // DREAM_GRAVITY (default 0.0 = OFF, behavior byte-identical to before).
         // Associative phase-gravity: AFTER consolidation, redistribute amplitude
@@ -3546,7 +3580,7 @@ fn run_experiment_l5_session(params: &Params) {
     );
 
     // --- "Naive" pass: dream on B from scratch ---
-    let mut engine_b_naive = build_l5_engine(&corpus_b, params, dim);
+    let mut engine_b_naive = build_l5_engine_aged(&corpus_b, params, dim, 0);
     let start_b_naive = Instant::now();
     std::env::set_var("DRIVE_CONTEXT", "engine_b_naive");
     let (chain_seeds_bn, phi_history_bn, _chain_totals_bn, quiescence_bn, _amp_deltas_bn,
