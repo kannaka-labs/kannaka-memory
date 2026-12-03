@@ -148,9 +148,25 @@ impl Medium {
     /// ‖G‖_F and pull `effective_dimensionality` down after every prune. And
     /// either way the product is computed at capacity² when only count² is ever
     /// read — up to 4× the work on a freshly-doubled store.
-    pub(crate) fn gram_matrix(&self) -> Array2<f32> {
+    ///
+    /// Memoized (km-recall-perf, 2026-12): the product depends only on the
+    /// live wavefront rows, not on energy or phase, and a served recall asked
+    /// for it twice (coherence expansion, then the observation's settle step).
+    /// The store keeps the last result and drops it whenever a row can have
+    /// changed — see [`super::wavefront_store::GramCache`] for why a stale read
+    /// is impossible. The returned matrix is exactly what
+    /// [`gram_symmetric_parallel`] produces for the current rows; callers share
+    /// it through the `Arc` rather than each owning N²·4 bytes.
+    pub(crate) fn gram_matrix(&self) -> std::sync::Arc<Array2<f32>> {
+        self.store.gram_cached(gram_symmetric_parallel)
+    }
+
+    /// The Gram computed from scratch, bypassing (and not touching) the cache.
+    /// Reference for the cache-equivalence tests.
+    #[cfg(test)]
+    pub(crate) fn gram_matrix_uncached(&self) -> Array2<f32> {
         let n = self.store.count();
-        let h = self.store.wavefronts.slice(s![..n, ..]);
+        let h = self.store.wavefronts().slice(s![..n, ..]);
         gram_symmetric_parallel(&h)
     }
 
@@ -246,7 +262,7 @@ impl Medium {
     /// `ChiralMedium::holistic_cloud_report` (reads the right hemisphere).
     pub fn spiral_field_2d(&self) -> Vec<(f32, f32, f32)> {
         let n = self.wavefront_count();
-        let wf = self.store.wavefronts.slice(ndarray::s![..n, ..]).to_owned();
+        let wf = self.store.wavefronts().slice(ndarray::s![..n, ..]).to_owned();
         let phases: Vec<f32> = self.store.phase.slice(ndarray::s![..n]).iter().copied().collect();
         Self::pca_field_2d(&wf, &phases)
     }
@@ -254,14 +270,14 @@ impl Medium {
     /// ADR-0037 Phase 4b: full 2-D spiral report over this medium's field.
     pub fn spiral_cloud_report(&self) -> crate::spiral::SpiralReport {
         let n = self.wavefront_count();
-        let wf = self.store.wavefronts.slice(ndarray::s![..n, ..]).to_owned();
+        let wf = self.store.wavefronts().slice(ndarray::s![..n, ..]).to_owned();
         let phases: Vec<f32> = self.store.phase.slice(ndarray::s![..n]).iter().copied().collect();
         Self::cloud_report_2d(&wf, &phases)
     }
 
     /// Cached-per-call cos/sin of every wavefront phase, for building
     /// cos(Δphase) terms without N² trig calls.
-    fn phase_trig(&self) -> (Vec<f32>, Vec<f32>) {
+    pub(crate) fn phase_trig(&self) -> (Vec<f32>, Vec<f32>) {
         let n = self.wavefront_count();
         let mut cos_p = Vec::with_capacity(n);
         let mut sin_p = Vec::with_capacity(n);
@@ -285,13 +301,7 @@ impl Medium {
         let mut coherence = Array2::zeros((n, n));
         for i in 0..n {
             for j in 0..n {
-                if i != j {
-                    let phase_coherence = cos_p[i] * cos_p[j] + sin_p[i] * sin_p[j];
-                    coherence[[i, j]] = phase_coherence * gram[[i, j]];
-                } else {
-                    // Self-coherence is 1.0
-                    coherence[[i, j]] = 1.0;
-                }
+                coherence[[i, j]] = coherence_entry(&gram, &cos_p, &sin_p, i, j);
             }
         }
 
@@ -446,8 +456,8 @@ impl Medium {
         for i in 0..n {
             for j in 0..n {
                 if i != j {
-                    let vec_i = self.store.wavefronts.row(i);
-                    let vec_j = self.store.wavefronts.row(j);
+                    let vec_i = self.store.wavefronts().row(i);
+                    let vec_j = self.store.wavefronts().row(j);
 
                     let dot_product: f32 =
                         vec_i.iter().zip(vec_j.iter()).map(|(a, b)| a * b).sum();
@@ -698,8 +708,8 @@ impl Medium {
             
             if let Some(idx2) = idx2 {
                 // Create superposition: mix two wavefront patterns
-                let vec1 = self.store.wavefronts.row(idx1);
-                let vec2 = self.store.wavefronts.row(idx2);
+                let vec1 = self.store.wavefronts().row(idx1);
+                let vec2 = self.store.wavefronts().row(idx2);
                 
                 let mix_ratio = 0.6 + temperature * 0.3; // Temperature affects mixing
                 let mut new_vector = Vec::with_capacity(vec1.len());
@@ -736,7 +746,7 @@ impl Medium {
     }
 
     /// Prune wavefronts with energy below threshold (forgetting during dreams)
-    fn prune_low_energy_wavefronts(&mut self, threshold: f32) -> usize {
+    pub(crate) fn prune_low_energy_wavefronts(&mut self, threshold: f32) -> usize {
         let mut to_remove = Vec::new();
 
         // Find wavefronts to remove
@@ -784,6 +794,30 @@ impl Medium {
             let noise = strength * (self.store.energy[i] / mean_energy);
             self.store.phase[i] += noise * (self.store.frequency[i] * 7.0 + self.store.phase[i] * 13.0).sin();
         }
+    }
+}
+
+/// One entry of [`Medium::coherence_matrix`], from the Gram and the per-row
+/// phase cos/sin ([`Medium::phase_trig`]).
+///
+/// This is THE definition: `coherence_matrix` fills every cell by calling it,
+/// and the recall-time coherence expansion calls it for just the cells it
+/// reads, so the two cannot drift and the values are bit-identical — same
+/// operands, same operations, same order.
+#[inline]
+pub(crate) fn coherence_entry(
+    gram: &Array2<f32>,
+    cos_p: &[f32],
+    sin_p: &[f32],
+    i: usize,
+    j: usize,
+) -> f32 {
+    if i != j {
+        let phase_coherence = cos_p[i] * cos_p[j] + sin_p[i] * sin_p[j];
+        phase_coherence * gram[[i, j]]
+    } else {
+        // Self-coherence is 1.0
+        1.0
     }
 }
 

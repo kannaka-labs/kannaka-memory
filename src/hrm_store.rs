@@ -817,7 +817,7 @@ impl HrmStore {
         } else {
             // Legacy: build from flat medium
             for (i, meta) in self.medium.store.metadata.iter().enumerate() {
-                let vector = self.medium.store.wavefronts.row(i).to_vec();
+                let vector = self.medium.store.wavefronts().row(i).to_vec();
                 let memory = HyperMemory {
                     id: meta.id,
                     vector,
@@ -2088,7 +2088,7 @@ impl HrmStore {
                     phase: s.phase[i],
                     tier: s.metadata[i].tier,
                     timestamp: s.timestamps[i],
-                    vector: s.wavefronts.row(i).to_vec(),
+                    vector: s.wavefronts().row(i).to_vec(),
                 })
                 .collect()
         };
@@ -5717,5 +5717,171 @@ mod tests {
             reloaded.get(&live_id).unwrap().map(|m| m.amplitude).unwrap_or(0.0) > 0.0,
             "control failed - a live row must come back alive, or the assertion above proves nothing"
         );
+    }
+    /// km-recall-perf: the Gram cache must be invisible through the REAL
+    /// recall path (`recall_resonance` → `Medium::recall` → coherence expansion,
+    /// then `apply_observation` → `observe_wavefronts` → `apply_dynamics`).
+    ///
+    /// Two identical flat stores; one reads the cache, the other is forced to
+    /// recompute the Gram on every read. Recalls with observation ON are
+    /// interleaved with inserts and deletes; after every step the hit ids, the
+    /// scores (`to_bits`), every medium energy and phase, and every cached
+    /// amplitude must be equal.
+    #[test]
+    fn gram_cache_is_invisible_through_recall_with_observation() {
+        use rand::{Rng, SeedableRng};
+
+        fn unit(mut v: Vec<f32>) -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v { *x /= n; }
+            v
+        }
+        // Recall decays energy by wall-clock age; pin rows to "not yet created"
+        // (age clamps to 0 ⇒ decay exactly 1.0) so arms run ms apart can only
+        // differ because of the cache.
+        fn pin_time(a: &mut HrmStore, b: &mut HrmStore) {
+            let future = chrono::Utc::now().timestamp_millis() + 86_400_000;
+            for t in a.medium.store.timestamps.iter_mut() { *t = future; }
+            b.medium.store.timestamps = a.medium.store.timestamps.clone();
+        }
+        fn assert_same(a: &HrmStore, b: &HrmStore, ctx: &str) {
+            let n = a.medium.wavefront_count();
+            assert_eq!(n, b.medium.wavefront_count(), "{ctx}: row count");
+            for i in 0..n {
+                let id = a.medium.store.metadata[i].id;
+                assert_eq!(id, b.medium.store.metadata[i].id, "{ctx}: id at {i}");
+                assert_eq!(a.medium.store.energy[i].to_bits(), b.medium.store.energy[i].to_bits(), "{ctx}: energy at {i}");
+                assert_eq!(a.medium.store.phase[i].to_bits(), b.medium.store.phase[i].to_bits(), "{ctx}: phase at {i}");
+                let (ma, mb) = (a.memory_cache.get(&id), b.memory_cache.get(&id));
+                assert_eq!(
+                    ma.map(|m| m.amplitude.to_bits()), mb.map(|m| m.amplitude.to_bits()),
+                    "{ctx}: cached amplitude of row {i}"
+                );
+            }
+        }
+
+        // The observation gate is a process-global env var that one other test
+        // in this binary switches off for a moment. A recall that lands in that
+        // window observes nothing, which would desynchronise the arms for a
+        // reason unrelated to the cache — so each recall confirms (via the
+        // dirty flag) that it did observe, and the whole sequence restarts if
+        // one did not. A cache defect is deterministic and fails every attempt.
+        let run = || -> Result<(usize, usize, usize), String> {
+            let pipeline_text = ["alpha harbor beacon", "northern trail floods", "quantum lattice hum"];
+            let (ta, tb) = (NamedTempFile::new().unwrap(), NamedTempFile::new().unwrap());
+            let mut cached = HrmStore::new_flat(make_test_pipeline(), ta.path().to_path_buf());
+            let mut reference = HrmStore::new_flat(make_test_pipeline(), tb.path().to_path_buf());
+            reference.medium.store.set_gram_cache_disabled(true);
+
+            let pipeline = make_test_pipeline();
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1977);
+            let mut make = |text: &str, spread: f32, tag: &str, amp: f32, phase: f32| {
+                let base = unit(pipeline.encode_text(text).unwrap());
+                let noise = unit((0..WAVEFRONT_DIM).map(|_| rng.gen_range(-1.0f32..1.0)).collect());
+                let v = unit(base.iter().zip(&noise).map(|(b, n)| b + spread * n).collect());
+                let mut m = HyperMemory::new(v, format!("{tag} near {text}"));
+                m.amplitude = amp;
+                m.phase = phase;
+                m
+            };
+            let mut ids = Vec::new();
+            for (qi, q) in pipeline_text.iter().enumerate() {
+                for k in 0..6 {
+                    let m = make(q, 0.25 + 0.2 * k as f32, &format!("seed{k}"), 0.4 + 0.08 * k as f32, 0.05 * (qi + k) as f32);
+                    ids.push(m.id);
+                    cached.insert(m.clone()).unwrap();
+                    reference.insert(m).unwrap();
+                }
+            }
+            let late: Vec<HyperMemory> = (0..3).map(|k| make(pipeline_text[k], 0.35, "late", 0.9, 0.1)).collect();
+            pin_time(&mut cached, &mut reference);
+            assert_same(&cached, &reference, "start");
+
+            let mut recalls = 0usize;
+            let mut step = 0usize;
+            let mut recall = |cached: &mut HrmStore, reference: &mut HrmStore, q: &str, k: usize| -> Result<(), String> {
+                step += 1;
+                let ctx = format!("recall #{step} {q:?} k={k}");
+                cached.dirty = false;
+                reference.dirty = false;
+                let ra = cached.recall_resonance(q, k).unwrap();
+                let rb = reference.recall_resonance(q, k).unwrap();
+                assert!(!ra.is_empty(), "{ctx}: no hits");
+                if !(cached.dirty && reference.dirty) {
+                    return Err(format!("{ctx}: observation gate was off"));
+                }
+                assert_eq!(ra.len(), rb.len(), "{ctx}: hit count");
+                for (rank, (x, y)) in ra.iter().zip(&rb).enumerate() {
+                    assert_eq!(x.id, y.id, "{ctx}: id at rank {rank}");
+                    assert_eq!(x.similarity.to_bits(), y.similarity.to_bits(), "{ctx}: similarity at rank {rank}");
+                    assert_eq!(x.resonance_strength.to_bits(), y.resonance_strength.to_bits(), "{ctx}: score at rank {rank}");
+                    assert_eq!(x.effective_strength.to_bits(), y.effective_strength.to_bits(), "{ctx}: effective strength at rank {rank}");
+                }
+                assert_same(cached, reference, &ctx);
+                recalls += 1;
+                Ok(())
+            };
+
+            recall(&mut cached, &mut reference, pipeline_text[0], 5)?;
+            recall(&mut cached, &mut reference, pipeline_text[0], 5)?;
+            recall(&mut cached, &mut reference, pipeline_text[1], 3)?;
+
+            // store a new memory
+            cached.insert(late[0].clone()).unwrap();
+            reference.insert(late[0].clone()).unwrap();
+            pin_time(&mut cached, &mut reference);
+            assert_same(&cached, &reference, "after insert");
+            recall(&mut cached, &mut reference, pipeline_text[0], 5)?;
+
+            // remove one from the middle (swap-remove rewrites a row)
+            assert!(cached.delete(&ids[2]).unwrap());
+            assert!(reference.delete(&ids[2]).unwrap());
+            pin_time(&mut cached, &mut reference);
+            assert_same(&cached, &reference, "after middle delete");
+            recall(&mut cached, &mut reference, pipeline_text[0], 6)?;
+
+            // remove the last row (count changes, no row is written)
+            let last = cached.medium.store.metadata[cached.medium.wavefront_count() - 1].id;
+            assert!(cached.delete(&last).unwrap());
+            assert!(reference.delete(&last).unwrap());
+            assert_same(&cached, &reference, "after last-row delete");
+            recall(&mut cached, &mut reference, pipeline_text[2], 8)?;
+
+            // same count, different last row
+            cached.insert(late[1].clone()).unwrap();
+            reference.insert(late[1].clone()).unwrap();
+            pin_time(&mut cached, &mut reference);
+            recall(&mut cached, &mut reference, pipeline_text[1], 4)?;
+
+            cached.insert(late[2].clone()).unwrap();
+            reference.insert(late[2].clone()).unwrap();
+            assert!(cached.delete(&ids[9]).unwrap());
+            assert!(reference.delete(&ids[9]).unwrap());
+            pin_time(&mut cached, &mut reference);
+            recall(&mut cached, &mut reference, pipeline_text[2], 5)?;
+            recall(&mut cached, &mut reference, pipeline_text[1], 10)?;
+
+            // The cache's answer is still the from-scratch product at the end.
+            let fresh = cached.medium.gram_matrix_uncached();
+            let got = cached.medium.gram_matrix();
+            assert!(
+                got.dim() == fresh.dim() && got.iter().zip(fresh.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "cached Gram is stale at the end of the sequence"
+            );
+            Ok((recalls, cached.medium.store.gram_compute_count(), reference.medium.store.gram_compute_count()))
+        };
+
+        let mut outcome = Err(String::new());
+        for _ in 0..5 {
+            outcome = run();
+            if outcome.is_ok() { break; }
+        }
+        let (recalls, cached_computes, reference_computes) =
+            outcome.unwrap_or_else(|e| panic!("could not complete a sequence with observation on: {e}"));
+        // Before the change every recall-with-observation computed the Gram
+        // twice. The cached arm computes it once per run of recalls between
+        // row changes (5 runs here).
+        assert_eq!(reference_computes, 2 * recalls, "reference arm: two Grams per recall");
+        assert_eq!(cached_computes, 6, "cached arm: one Gram per row-change epoch that is recalled against");
     }
 }

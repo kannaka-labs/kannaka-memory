@@ -61,7 +61,7 @@ fn recall_ranks_exact_match_first_under_belief() {
 fn new_medium_is_empty() {
     let medium = Medium::new();
     assert_eq!(medium.wavefront_count(), 0);
-    assert_eq!(medium.store.wavefronts.dim(), (0, WAVEFRONT_DIM));
+    assert_eq!(medium.store.wavefronts().dim(), (0, WAVEFRONT_DIM));
 }
 
 #[test]
@@ -963,8 +963,8 @@ fn audio_visual_subspace_overlap() {
     let _visual_id = medium.store_visual(&visual_vector, "[SEE] pattern_visual.jpg | pattern", 1.0).unwrap();
 
     // Check that the wavefronts have some overlap despite different codebooks
-    let audio_wavefront = medium.store.wavefronts.row(0);
-    let visual_wavefront = medium.store.wavefronts.row(1);
+    let audio_wavefront = medium.store.wavefronts().row(0);
+    let visual_wavefront = medium.store.wavefronts().row(1);
 
     let similarity: f32 = audio_wavefront.iter()
         .zip(visual_wavefront.iter())
@@ -2363,5 +2363,657 @@ fn probe_chiral_store_cost_vs_size() {
         let ratio = first.map(|f| per_us as f64 / f as f64).unwrap_or(1.0);
         if first.is_none() { first = Some(per_us.max(1)); }
         println!("PROBE chiral.store_with_facets items={n} rows={} {per_us} us/item  x{ratio:.2}", cm.right.count());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// km-recall-perf (2026-12): the Gram matrix is memoized in the store.
+//
+// A served recall computed H·Hᵀ twice (coherence expansion, then the
+// observation's settle step). The cache must be invisible: every value read
+// through it is bit-identical to a fresh computation, and no mutation of the
+// rows can leave a stale matrix readable. These tests are that contract.
+// ---------------------------------------------------------------------------
+
+mod gram_cache {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use std::sync::Arc;
+
+    fn normalized(mut v: Vec<f32>) -> Vec<f32> {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+
+    fn random_row(rng: &mut ChaCha8Rng) -> Vec<f32> {
+        (0..WAVEFRONT_DIM).map(|_| rng.gen_range(-1.0f32..1.0)).collect()
+    }
+
+    /// A unit vector at cosine ≈ 1/sqrt(1+spread²) from `base` (also unit).
+    fn near(base: &[f32], spread: f32, rng: &mut ChaCha8Rng) -> Vec<f32> {
+        let noise = normalized(random_row(rng));
+        normalized(base.iter().zip(&noise).map(|(b, n)| b + spread * n).collect())
+    }
+
+    fn bits(a: &ndarray::Array2<f32>) -> Vec<u32> {
+        a.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The cache's answer for `m` right now is bit-identical to a from-scratch
+    /// Gram of its current live rows.
+    #[track_caller]
+    fn assert_fresh(m: &Medium, ctx: &str) {
+        let fresh = m.gram_matrix_uncached();
+        let got = m.gram_matrix();
+        assert_eq!(got.dim(), fresh.dim(), "{ctx}: shape (stale extent served)");
+        assert_eq!(got.dim(), (m.wavefront_count(), m.wavefront_count()), "{ctx}: not live count");
+        assert!(bits(&got) == bits(&fresh), "{ctx}: cached Gram differs from a fresh one (STALE READ)");
+    }
+
+    /// A small correlated field: three query directions, several rows near
+    /// each, mixed energies and phases — so coherence expansion admits
+    /// neighbours and the dynamics step has real interference to integrate.
+    fn build_field(pipeline: &EncodingPipeline, queries: &[&str], seed: u64) -> Medium {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut m = Medium::new();
+        for (qi, q) in queries.iter().enumerate() {
+            let base = normalized(pipeline.encode_text(q).unwrap());
+            for k in 0..6 {
+                let v = near(&base, 0.25 + 0.2 * k as f32, &mut rng);
+                m.add_wavefront(&v, format!("near {q} #{k}"), 0.4 + 0.1 * k as f32).unwrap();
+                let idx = m.wavefront_count() - 1;
+                m.store.phase[idx] = 0.07 * (qi as f32 + 1.0) * k as f32;
+            }
+        }
+        for t in 0..8 {
+            m.store(&format!("an unrelated note number {t} about weather and tides"), 0.6, pipeline)
+                .unwrap();
+        }
+        pin_time(&mut m);
+        // `store` settles the field and so leaves a Gram cached; hand the
+        // fixture out cold so each test controls when the first one is built.
+        let _ = m.store.wavefronts_mut();
+        m
+    }
+
+    const QUERIES: [&str; 3] = ["alpha harbor beacon", "northern trail floods", "quantum lattice hum"];
+
+    /// A fresh copy of the shared fixture field (26 rows), with a cold cache.
+    /// Built once per test binary — at dim 10,000 an unoptimized build spends
+    /// seconds constructing it — and cloned per use.
+    fn field() -> Medium {
+        static FIELD: std::sync::OnceLock<Medium> = std::sync::OnceLock::new();
+        let mut m = FIELD
+            .get_or_init(|| build_field(&make_test_pipeline(), &QUERIES, 42))
+            .clone();
+        assert!(!m.store.gram_is_cached(), "fixture must be handed out cold");
+        pin_time(&mut m);
+        m
+    }
+
+    /// Recall scores read `effective_strength`, which decays with wall-clock
+    /// age. Pin every row to "created in the future" (age clamps to 0, decay is
+    /// exactly 1.0) so two arms that run milliseconds apart cannot differ for a
+    /// reason unrelated to the cache.
+    fn pin_time(m: &mut Medium) {
+        let future = Utc::now().timestamp_millis() + 86_400_000;
+        for t in m.store.timestamps.iter_mut() {
+            *t = future;
+        }
+    }
+
+    /// Exactly what `HrmStore::apply_observation` does to the medium.
+    fn recall_and_observe(
+        m: &mut Medium,
+        candidates: Option<&[usize]>,
+        query: &str,
+        top_k: usize,
+        pipeline: &EncodingPipeline,
+    ) -> Vec<Resonance> {
+        let results = m.recall_against(candidates, query, top_k, pipeline).unwrap();
+        let observations: Vec<(usize, f32)> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                m.get_wavefront_index(&r.id).map(|index| {
+                    let ranking_factor = 1.0 - (i as f32 / results.len() as f32);
+                    (index, r.resonance_strength.abs().min(1.0).max(0.1) * ranking_factor)
+                })
+            })
+            .collect();
+        m.observe_wavefronts(&observations);
+        results
+    }
+
+    /// New rows get random v4 ids and a wall-clock timestamp. Copy both from
+    /// the cached arm onto the reference arm (by index) so the arms stay
+    /// comparable id-for-id; neither is an input to the Gram.
+    fn realign(a: &mut Medium, b: &mut Medium) {
+        assert_eq!(a.wavefront_count(), b.wavefront_count(), "arms diverged in row count");
+        for i in 0..a.wavefront_count() {
+            let (ida, idb) = (a.store.metadata[i].id, b.store.metadata[i].id);
+            if ida != idb {
+                b.update_wavefront_id(&idb, ida).unwrap();
+            }
+        }
+        pin_time(a);
+        b.store.timestamps = a.store.timestamps.clone();
+    }
+
+    #[track_caller]
+    fn assert_same_state(a: &Medium, b: &Medium, ctx: &str) {
+        let n = a.wavefront_count();
+        assert_eq!(n, b.wavefront_count(), "{ctx}: row count");
+        for i in 0..n {
+            assert_eq!(a.store.metadata[i].id, b.store.metadata[i].id, "{ctx}: id at {i}");
+            assert_eq!(a.store.metadata[i].content, b.store.metadata[i].content, "{ctx}: content at {i}");
+            assert_eq!(
+                a.store.energy[i].to_bits(), b.store.energy[i].to_bits(),
+                "{ctx}: energy at {i}: {} vs {}", a.store.energy[i], b.store.energy[i]
+            );
+            assert_eq!(
+                a.store.phase[i].to_bits(), b.store.phase[i].to_bits(),
+                "{ctx}: phase at {i}: {} vs {}", a.store.phase[i], b.store.phase[i]
+            );
+            assert_eq!(
+                a.store.frequency[i].to_bits(), b.store.frequency[i].to_bits(),
+                "{ctx}: frequency at {i}"
+            );
+            assert!(
+                a.store.wavefronts().row(i).iter().zip(b.store.wavefronts().row(i).iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{ctx}: row {i} differs"
+            );
+        }
+        assert_eq!(
+            a.total_energy_dampened.to_bits(), b.total_energy_dampened.to_bits(),
+            "{ctx}: total_energy_dampened"
+        );
+    }
+
+    #[track_caller]
+    fn assert_same_results(a: &[Resonance], b: &[Resonance], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: result count");
+        for (k, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.id, y.id, "{ctx}: id at rank {k}");
+            assert_eq!(x.content, y.content, "{ctx}: content at rank {k}");
+            assert_eq!(x.similarity.to_bits(), y.similarity.to_bits(), "{ctx}: similarity at rank {k}");
+            assert_eq!(
+                x.resonance_strength.to_bits(), y.resonance_strength.to_bits(),
+                "{ctx}: resonance_strength at rank {k}"
+            );
+            assert_eq!(
+                x.effective_strength.to_bits(), y.effective_strength.to_bits(),
+                "{ctx}: effective_strength at rank {k}"
+            );
+        }
+    }
+
+    /// Cached Gram == fresh Gram, bit for bit, at the production dimension
+    /// (10,000) with a few hundred rows.
+    #[test]
+    fn cached_gram_is_bit_identical_to_fresh_at_dim_10000() {
+        assert_eq!(WAVEFRONT_DIM, 10_000, "this test is meant to run at the production dim");
+        let n = 200usize;
+        let mut rng = ChaCha8Rng::seed_from_u64(0x6172_616d);
+        let mut m = Medium::new();
+        for i in 0..n {
+            m.add_wavefront(&random_row(&mut rng), format!("row {i}"), 0.5).unwrap();
+        }
+        // Capacity (256) exceeds the live count: the cache must hold the live
+        // n×n product, not capacity².
+        assert!(m.capacity() > n);
+        assert!(!m.store.gram_is_cached(), "nothing computed yet");
+
+        let first = m.gram_matrix();
+        assert_eq!(m.store.gram_compute_count(), 1);
+        let second = m.gram_matrix();
+        assert!(Arc::ptr_eq(&first, &second), "second read must be the cached matrix");
+        assert_eq!(m.store.gram_compute_count(), 1, "second read must not recompute");
+
+        // `gram_matrix_uncached` is the pre-cache body of `gram_matrix`: the
+        // kernel on the live slice.
+        let fresh = m.gram_matrix_uncached();
+        assert_eq!(first.dim(), (n, n));
+        assert!(bits(&first) == bits(&fresh), "cached != fresh (bitwise)");
+    }
+
+    /// Same contract on the kernel's PARALLEL path (N ≥ 512, ragged last
+    /// block), which production sizes take. Driven through the store directly
+    /// at a small dimension so an unoptimized test build stays fast; a `Medium`
+    /// is fixed at dim 10,000.
+    #[test]
+    fn cached_gram_is_bit_identical_to_fresh_on_the_parallel_kernel_path() {
+        use crate::medium::dynamics::gram_symmetric_parallel;
+        let (n, dim) = (777usize, 97usize);
+        let mut rng = ChaCha8Rng::seed_from_u64(777);
+        let mut store = WavefrontStore::new(dim);
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let row: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            ids.push(store.insert(&row, format!("row {i}"), 0.5));
+        }
+        let fresh = |s: &WavefrontStore| {
+            gram_symmetric_parallel(&s.wavefronts().slice(ndarray::s![..s.count(), ..]))
+        };
+
+        let cached = store.gram_cached(gram_symmetric_parallel);
+        assert_eq!(cached.dim(), (n, n));
+        assert!(bits(&cached) == bits(&fresh(&store)), "cached != fresh (bitwise)");
+        assert!(Arc::ptr_eq(&cached, &store.gram_cached(gram_symmetric_parallel)));
+        assert_eq!(store.gram_compute_count(), 1);
+        drop(cached);
+
+        // Swap-remove from the first block, then drop the last row: both must
+        // be seen, and the result must still be the fresh product.
+        assert!(store.remove(&ids[10]));
+        let g = store.gram_cached(gram_symmetric_parallel);
+        assert_eq!(g.dim(), (n - 1, n - 1));
+        assert!(bits(&g) == bits(&fresh(&store)), "after swap-remove");
+        drop(g);
+        let last = store.metadata[store.count() - 1].id;
+        assert!(store.remove(&last));
+        let g = store.gram_cached(gram_symmetric_parallel);
+        assert_eq!(g.dim(), (n - 2, n - 2));
+        assert!(bits(&g) == bits(&fresh(&store)), "after last-row remove");
+        assert_eq!(store.gram_compute_count(), 3);
+    }
+
+    /// Every path that can change a wavefront row — or the live count — leaves
+    /// the next Gram read fresh. Each case warms the cache, mutates, then
+    /// compares the cache's answer against a from-scratch product.
+    #[test]
+    fn every_row_mutation_path_invalidates_the_cache() {
+        let pipeline = make_test_pipeline();
+        let queries = QUERIES;
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+
+        type Mutation<'a> = (&'a str, Box<dyn FnMut(&mut Medium) + 'a>);
+        let extra_row = near(&normalized(pipeline.encode_text(queries[0]).unwrap()), 0.5, &mut rng);
+        let replacement = normalized(random_row(&mut rng));
+        let audio: Vec<f32> = (0..AUDIO_FEATURE_DIM).map(|i| (i as f32 * 0.37).sin()).collect();
+        let visual: Vec<f32> = (0..VISUAL_FEATURE_DIM).map(|i| (i as f32 * 0.11).cos()).collect();
+
+        let mutations: Vec<Mutation> = vec![
+            ("add_wavefront (append)", Box::new(|m| {
+                m.add_wavefront(&extra_row, "appended".into(), 0.7).unwrap();
+            })),
+            ("add_wavefront across a capacity doubling", Box::new(|m| {
+                let cap = m.capacity();
+                let mut r = ChaCha8Rng::seed_from_u64(5);
+                while m.wavefront_count() <= cap {
+                    m.add_wavefront(&normalized(random_row(&mut r)), "grow".into(), 0.5).unwrap();
+                }
+                assert!(m.capacity() > cap);
+            })),
+            ("store (text, with interference + dynamics)", Box::new(|m| {
+                m.store("a brand new memory about the harbor", 0.8, &pipeline).unwrap();
+            })),
+            ("store_audio", Box::new(|m| {
+                m.store_audio(&audio, "HEAR:test.mp3", 0.6).unwrap();
+            })),
+            ("store_visual", Box::new(|m| {
+                m.store_visual(&visual, "[SEE] test.jpg", 0.6).unwrap();
+            })),
+            ("remove_wavefront (middle row: swap-remove rewrites a row)", Box::new(|m| {
+                let id = m.store.metadata[3].id;
+                assert!(m.remove_wavefront(&id).unwrap());
+            })),
+            ("remove_wavefront (LAST row: len changes, no row is written)", Box::new(|m| {
+                let id = m.store.metadata[m.wavefront_count() - 1].id;
+                assert!(m.remove_wavefront(&id).unwrap());
+            })),
+            ("remove last then append a different row (same count, new row)", Box::new(|m| {
+                let n = m.wavefront_count();
+                let id = m.store.metadata[n - 1].id;
+                assert!(m.remove_wavefront(&id).unwrap());
+                m.add_wavefront(&replacement, "replacement".into(), 0.5).unwrap();
+                assert_eq!(m.wavefront_count(), n);
+            })),
+            ("relate_wavefronts (appends an association row)", Box::new(|m| {
+                m.relate_wavefronts(0, 1).unwrap();
+            })),
+            ("introspect (appends a self-referential row)", Box::new(|m| {
+                m.introspect(&pipeline).unwrap();
+            })),
+            ("dream (prunes low-energy rows)", Box::new(|m| {
+                let before = m.wavefront_count();
+                m.store.energy[2] = 0.0;
+                m.store.energy[5] = 0.0;
+                m.prune_low_energy_wavefronts(0.01);
+                assert_eq!(m.wavefront_count(), before - 2, "prune removed the two drained rows");
+                m.dream(1, None);
+            })),
+            ("in-place row edit through wavefronts_mut", Box::new(|m| {
+                let row = ndarray::Array1::from(replacement.clone());
+                m.store.wavefronts_mut().row_mut(4).assign(&row);
+            })),
+            ("single-cell edit through wavefronts_mut", Box::new(|m| {
+                m.store.wavefronts_mut()[[1, 17]] += 0.5;
+            })),
+            ("whole-tensor replacement through wavefronts_mut", Box::new(|m| {
+                let mut wf = m.store.wavefronts().clone();
+                wf.mapv_inplace(|x| x * 0.5);
+                *m.store.wavefronts_mut() = wf;
+            })),
+            ("direct write to the public `len` field", Box::new(|m| {
+                m.store.len -= 1;
+                m.store.metadata.pop();
+                m.store.timestamps.pop();
+            })),
+            ("compact (tensor reallocated to the live count)", Box::new(|m| {
+                assert!(m.capacity() > m.wavefront_count());
+                m.compact();
+                assert_eq!(m.capacity(), m.wavefront_count());
+            })),
+        ];
+
+        for (name, mut mutate) in mutations {
+            let mut m = field();
+            let before = m.gram_matrix();
+            assert!(m.store.gram_is_cached(), "{name}: cache warm before the mutation");
+            assert_fresh(&m, name);
+            let before_bits = bits(&before);
+            let before_dim = before.dim();
+            drop(before);
+
+            mutate(&mut m);
+
+            assert_fresh(&m, name);
+            // Anti-vacuity: apart from compact (which drops only dead capacity
+            // rows) every case really changes the product, so serving the old
+            // matrix would have been a visibly wrong answer.
+            let after = m.gram_matrix();
+            if !name.starts_with("compact") {
+                assert!(
+                    after.dim() != before_dim || bits(&after) != before_bits,
+                    "{name}: the mutation did not change the Gram, so this case proves nothing"
+                );
+            }
+        }
+    }
+
+    /// Any `&mut` door to the rows empties the cache at the moment it opens —
+    /// before a single write — which is why a stale read is impossible rather
+    /// than merely untested.
+    #[test]
+    fn mutable_row_access_empties_the_cache_before_any_write() {
+        let mut m = field();
+        let _ = m.gram_matrix();
+        assert!(m.store.gram_is_cached());
+        let _ = m.store.wavefronts_mut(); // no write at all
+        assert!(!m.store.gram_is_cached(), "wavefronts_mut must invalidate on access");
+
+        // Energy / frequency / phase are not inputs to the Gram: mutating them
+        // keeps the cached matrix (that is the whole win — the observation's
+        // settle step runs right after recall, having changed only these).
+        let g = m.gram_matrix();
+        let computes = m.store.gram_compute_count();
+        m.store.energy[0] = 1.25;
+        m.store.phase[1] += 0.3;
+        m.store.frequency[2] = 2.0;
+        m.reset_energies(0.5);
+        m.apply_dynamics(0.05);
+        m.observe_wavefronts(&[(0, 0.9), (3, 0.4)]);
+        m.apply_chiral_field_perturbation(0.05);
+        assert!(Arc::ptr_eq(&g, &m.gram_matrix()), "phase/energy edits must not drop the cache");
+        assert_eq!(m.store.gram_compute_count(), computes);
+        assert_fresh(&m, "after energy/phase-only mutations");
+    }
+
+    /// A clone shares the cached matrix (no second N² allocation) and each side
+    /// invalidates independently; a loaded medium starts cold.
+    #[test]
+    fn clone_and_load_never_serve_another_fields_gram() {
+        let mut a = field();
+        let ga = a.gram_matrix();
+        let mut b = a.clone();
+        assert!(Arc::ptr_eq(&ga, &b.gram_matrix()), "clone shares the matrix, does not copy it");
+
+        b.add_wavefront(&normalized(vec![1.0; WAVEFRONT_DIM]), "only in b".into(), 0.5).unwrap();
+        assert_fresh(&b, "clone after its own mutation");
+        assert!(Arc::ptr_eq(&ga, &a.gram_matrix()), "mutating the clone must not disturb the original");
+        assert_fresh(&a, "original after the clone mutated");
+
+        let id = a.store.metadata[0].id;
+        a.remove_wavefront(&id).unwrap();
+        assert_fresh(&a, "original after its own mutation");
+        assert_fresh(&b, "clone after the original mutated");
+
+        let file = NamedTempFile::new().unwrap();
+        a.save(file.path()).unwrap();
+        let loaded = Medium::load(file.path()).unwrap();
+        assert!(!loaded.store.gram_is_cached(), "a loaded medium starts with an empty cache");
+        assert_fresh(&loaded, "loaded medium");
+        assert!(bits(&loaded.gram_matrix()) == bits(&a.gram_matrix_uncached()), "load round-trips the rows");
+    }
+
+    /// The lazy coherence expansion (A2) returns exactly what the original
+    /// full-matrix expansion returns: same neighbours, same order, same bits.
+    #[test]
+    fn lazy_coherence_expansion_matches_full_matrix_expansion() {
+        let m = field();
+        let n = m.wavefront_count();
+
+        // Entry-wise: every cell the lazy path can read equals the full matrix.
+        let full = m.coherence_matrix();
+        let gram = m.gram_matrix();
+        let (cos_p, sin_p) = m.phase_trig();
+        for i in 0..n {
+            for j in 0..n {
+                let lazy = crate::medium::dynamics::coherence_entry(&gram, &cos_p, &sin_p, i, j);
+                assert_eq!(lazy.to_bits(), full[[i, j]].to_bits(), "coherence ({i},{j})");
+            }
+        }
+
+        // End to end, against the retained full-matrix reference implementation.
+        let mut admitted = 0usize;
+        for seeds in [vec![0usize], vec![1, 7, 13], vec![2, 3, 19, 20, 22], vec![]] {
+            let initial: Vec<Resonance> = seeds
+                .iter()
+                .map(|&i| Resonance {
+                    id: m.store.metadata[i].id,
+                    content: m.store.metadata[i].content.clone(),
+                    similarity: 0.9,
+                    resonance_strength: 0.9 - 0.01 * i as f32,
+                    effective_strength: m.store.energy[i],
+                })
+                .collect();
+            for max_total in [seeds.len(), seeds.len() + 1, seeds.len() + 4, 64] {
+                let reference = m.expand_with_coherence(&initial, max_total);
+                let lazy = m.expand_with_coherence_filtered(&initial, max_total, None);
+                assert_same_results(&lazy, &reference, &format!("seeds={seeds:?} max={max_total}"));
+                admitted += lazy.len().saturating_sub(initial.len().min(max_total));
+            }
+        }
+        assert!(admitted > 0, "the fixture never admitted a neighbour, so the comparison is vacuous");
+    }
+
+    /// Two-arm sequence: identical media, one reading the cache and one forced
+    /// to recompute the Gram on every read. Recalls WITH observation are
+    /// interleaved with every kind of row mutation; after every step the result
+    /// ids, the scores (`to_bits`), and every energy and phase must be equal.
+    #[test]
+    fn cached_and_recomputed_arms_agree_bitwise_through_recalls_and_mutations() {
+        let pipeline = make_test_pipeline();
+        let queries = QUERIES;
+        let mut cached = field();
+        let mut reference = cached.clone();
+        reference.store.set_gram_cache_disabled(true);
+        assert_same_state(&cached, &reference, "start");
+
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let new_rows: Vec<Vec<f32>> = (0..3)
+            .map(|k| near(&normalized(pipeline.encode_text(queries[k]).unwrap()), 0.4, &mut rng))
+            .collect();
+        let edit_row = near(&normalized(pipeline.encode_text(queries[1]).unwrap()), 0.3, &mut rng);
+
+        enum Step<'a> {
+            Recall(&'a str, usize),
+            RecallBeam(&'a str, usize, Vec<usize>),
+            Mutate(&'a str, Box<dyn Fn(&mut Medium) + 'a>),
+        }
+        let steps: Vec<Step> = vec![
+            Step::Recall(queries[0], 5),
+            Step::Recall(queries[0], 5),
+            Step::Recall(queries[1], 3),
+            Step::Mutate("store text", Box::new(|m| {
+                m.store("a brand new memory about the harbor beacon", 0.8, &pipeline).unwrap();
+            })),
+            Step::Recall(queries[0], 5),
+            Step::Mutate("remove middle row", Box::new(|m| {
+                let id = m.store.metadata[3].id;
+                m.remove_wavefront(&id).unwrap();
+            })),
+            Step::Recall(queries[2], 8),
+            Step::Mutate("remove last row", Box::new(|m| {
+                let id = m.store.metadata[m.wavefront_count() - 1].id;
+                m.remove_wavefront(&id).unwrap();
+            })),
+            Step::Recall(queries[1], 4),
+            Step::Mutate("relate two rows", Box::new(|m| {
+                m.relate_wavefronts(0, 1).unwrap();
+            })),
+            Step::Recall(queries[0], 6),
+            Step::Mutate("append near-duplicate rows", Box::new(|m| {
+                for (k, v) in new_rows.iter().enumerate() {
+                    m.add_wavefront(v, format!("late arrival {k}"), 0.9).unwrap();
+                }
+            })),
+            Step::RecallBeam(queries[2], 4, (0..40).step_by(2).collect()),
+            Step::Recall(queries[2], 4),
+            Step::Mutate("edit a row in place", Box::new(|m| {
+                let row = ndarray::Array1::from(edit_row.clone());
+                m.store.wavefronts_mut().row_mut(7).assign(&row);
+            })),
+            Step::Recall(queries[1], 5),
+            Step::Mutate("dream", Box::new(|m| {
+                m.dream(2, None);
+            })),
+            Step::Recall(queries[0], 5),
+            Step::Mutate("compact", Box::new(|m| m.compact())),
+            Step::Recall(queries[1], 5),
+            Step::Mutate("remove last, append different (same count)", Box::new(|m| {
+                let id = m.store.metadata[m.wavefront_count() - 1].id;
+                m.remove_wavefront(&id).unwrap();
+                m.add_wavefront(&edit_row, "swapped in".into(), 0.7).unwrap();
+            })),
+            Step::Recall(queries[1], 5),
+            Step::Recall(queries[2], 10),
+        ];
+
+        let mut recalls = 0usize;
+        let mut expanded_or_moved = false;
+        for (k, step) in steps.iter().enumerate() {
+            match step {
+                Step::Recall(q, top_k) | Step::RecallBeam(q, top_k, _) => {
+                    let beam: Option<&[usize]> = match step {
+                        Step::RecallBeam(_, _, b) => Some(b.as_slice()),
+                        _ => None,
+                    };
+                    let ctx = format!("step {k}: recall {q:?} k={top_k} beam={}", beam.is_some());
+                    let energy_before: Vec<u32> =
+                        cached.store.energy.iter().map(|e| e.to_bits()).collect();
+                    let ra = recall_and_observe(&mut cached, beam, q, *top_k, &pipeline);
+                    let rb = recall_and_observe(&mut reference, beam, q, *top_k, &pipeline);
+                    assert!(!ra.is_empty(), "{ctx}: recall returned nothing");
+                    assert_same_results(&ra, &rb, &ctx);
+                    assert_same_state(&cached, &reference, &ctx);
+                    let energy_after: Vec<u32> =
+                        cached.store.energy.iter().map(|e| e.to_bits()).collect();
+                    expanded_or_moved |= energy_before != energy_after;
+                    recalls += 1;
+                }
+                Step::Mutate(name, f) => {
+                    let ctx = format!("step {k}: {name}");
+                    f(&mut cached);
+                    f(&mut reference);
+                    realign(&mut cached, &mut reference);
+                    assert_same_state(&cached, &reference, &ctx);
+                }
+            }
+            assert_fresh(&cached, &format!("step {k}: cached arm"));
+        }
+
+        assert!(expanded_or_moved, "observation never changed an energy: the sequence is vacuous");
+        // The cached arm really took the cache path; the reference arm never did.
+        let (ca, cb) = (cached.store.gram_compute_count(), reference.store.gram_compute_count());
+        assert!(!reference.store.gram_is_cached(), "reference arm must hold no cache");
+        assert!(
+            cb >= ca + recalls,
+            "cached arm computed the Gram {ca}x, reference {cb}x over {recalls} recalls — \
+             the cache is not being hit"
+        );
+    }
+
+    /// Measurement, not a gate. Synthetic production-sized field: N=2,890 rows
+    /// at dim 10,000 (the O1 store's shape). Times one recall-with-observation
+    /// cold (what every served recall cost before: Gram for the expansion, Gram
+    /// again for the settle step) and warm (cached).
+    ///
+    /// cargo test --release --lib gram_cache::measure -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement: ~1 GB RAM, run in --release with --nocapture"]
+    fn measure_recall_with_observation_cold_vs_warm() {
+        use std::time::Instant;
+        const N: usize = 2_890;
+        let pipeline = make_test_pipeline();
+        let query = "alpha harbor beacon";
+        let base = normalized(pipeline.encode_text(query).unwrap());
+        let mut rng = ChaCha8Rng::seed_from_u64(2890);
+        let mut m = Medium::new();
+        for i in 0..N {
+            // 1 in 40 rows near the query so the recall has real hits, the
+            // expansion real neighbours and the dynamics real interference.
+            let v = if i % 40 == 0 { near(&base, 0.6, &mut rng) } else { normalized(random_row(&mut rng)) };
+            m.add_wavefront(&v, format!("row {i}"), 0.6).unwrap();
+        }
+        pin_time(&mut m);
+        assert_eq!(m.wavefront_count(), N);
+
+        let time = |m: &mut Medium| {
+            let t = Instant::now();
+            let r = recall_and_observe(m, None, query, 8, &pipeline);
+            (t.elapsed(), r.len())
+        };
+
+        // BEFORE: every Gram read recomputes (two per recall), plus the full
+        // N×N coherence matrix the expansion used to build.
+        let mut before = m.clone();
+        before.store.set_gram_cache_disabled(true);
+        let t = Instant::now();
+        let _full = before.coherence_matrix();
+        let coherence_full = t.elapsed();
+        drop(_full);
+        let (before_1, hits) = time(&mut before);
+        let (before_2, _) = time(&mut before);
+
+        let t = Instant::now();
+        let g = m.gram_matrix_uncached();
+        let gram_once = t.elapsed();
+        drop(g);
+
+        // AFTER: cold = first recall since the rows last changed (one Gram),
+        // warm = every later recall until they change again (none).
+        let (cold, _) = time(&mut m);
+        let (warm_1, _) = time(&mut m);
+        let (warm_2, _) = time(&mut m);
+        let (warm_3, _) = time(&mut m);
+
+        eprintln!("N={N} dim={WAVEFRONT_DIM} threads={} hits={hits}", rayon::current_num_threads());
+        eprintln!("one Gram (uncached kernel)            : {gram_once:?}");
+        eprintln!("full coherence_matrix (Gram + N² fill) : {coherence_full:?}");
+        eprintln!("recall+observe, cache OFF (2 Grams)    : {before_1:?}, {before_2:?}");
+        eprintln!("  (pre-change code also built the N² coherence matrix inside recall;");
+        eprintln!("   cache OFF here still uses the lazy expansion, so true 'before' is higher)");
+        eprintln!("recall+observe, cache ON, cold (1 Gram): {cold:?}");
+        eprintln!("recall+observe, cache ON, warm (0 Gram): {warm_1:?}, {warm_2:?}, {warm_3:?}");
+        assert_eq!(m.store.gram_compute_count(), 1, "warm recalls must not recompute");
     }
 }
