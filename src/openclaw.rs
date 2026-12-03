@@ -2706,6 +2706,26 @@ impl KannakaMemorySystem {
             consol_report.skip_links_created, consol_report.hallucinations_created,
             consol_report.kannaktopus_actions, consol_report.kannaktopus_targets);
 
+        // Her own words in destructive interference are reported, not dampened.
+        // The list is kept beside the store so it can be shown to her.
+        if !consol_report.said_conflicts.is_empty() {
+            eprintln!(
+                "[dream] {} said-memories are in destructive interference (not dampened); most pairs: {}",
+                consol_report.said_conflicts.len(),
+                consol_report.said_conflicts[0].1
+            );
+            let rows: Vec<serde_json::Value> = consol_report.said_conflicts.iter().map(|(id, n)| {
+                let text = self.engine.store.get(id).ok().flatten()
+                    .map(|m| m.content.chars().take(200).collect::<String>()).unwrap_or_default();
+                serde_json::json!({"id": id.to_string(), "destructive_pairs": n, "text": text})
+            }).collect();
+            let doc = serde_json::json!({"dreamed_at": chrono::Utc::now().to_rfc3339(), "conflicts": rows});
+            let path = crate::config::KannakaConfig::data_dir().join("said-conflicts.json");
+            if let Err(e) = std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap_or_default()) {
+                eprintln!("[dream] could not write {}: {e}", path.display());
+            }
+        }
+
         // Phase 3: Callosal coupling — sync insights between hemispheres post-consolidation
         self.engine.store.callosal_kuramoto(0.3);
         eprintln!("[dream] Callosal Kuramoto coupling complete (dt=0.3)");

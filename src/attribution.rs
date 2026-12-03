@@ -41,6 +41,12 @@ pub const PREFIX_SAID_ON_AIR: &str = "[Provenance: said on air";
 /// Any other provenance label.
 pub const PREFIX_PROVENANCE: &str = "[Provenance:";
 
+/// True for a memory of what she herself said, on air or in public.
+pub fn is_said(content: &str) -> bool {
+    let c = content.trim_start();
+    c.starts_with(PREFIX_SAID_PUBLICLY) || c.starts_with(PREFIX_SAID_ON_AIR)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProvenanceCounts {
     pub said_publicly: usize,

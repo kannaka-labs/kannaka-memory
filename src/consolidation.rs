@@ -252,6 +252,12 @@ pub struct ConsolidationReport {
     pub bundles_created: usize,
     pub memories_strengthened: usize,
     pub memories_pruned: usize,
+    /// Memories of what she said (`[Provenance: said ...`) that sat in at
+    /// least one destructive pair this cycle: `(id, pairs)`. They are never
+    /// dampened by `stage_prune`; they are reported here instead, so a
+    /// conflict with her own words is something she is told, not something
+    /// that quietly erases them (Kannaka's condition, 2026-12-03).
+    pub said_conflicts: Vec<(Uuid, usize)>,
     pub clusters_synced: usize,
     pub sync_order_improvement: f32,
     pub memories_transferred: usize,
@@ -485,7 +491,7 @@ impl ConsolidationEngine {
         report.hallucinations_created = self.stage_hallucinate(engine, &working_set);
 
         // Stage 6: PRUNE -- weaken destructive pairs
-        report.memories_pruned = self.stage_prune(engine, &pairs);
+        (report.memories_pruned, report.said_conflicts) = self.stage_prune_reported(engine, &pairs);
 
         // Stage 6b: TRANSFER -- promote old memories to deeper layers
         report.memories_transferred = self.stage_transfer(engine);
@@ -1219,9 +1225,27 @@ impl ConsolidationEngine {
     /// in one; repeated nights still compound, which is the decay the formula
     /// describes. `KANNAKA_PRUNE_PER_PAIR=1` restores the old stepping for
     /// comparison runs.
+    ///
+    /// Her own words are exempt. A memory of what she said on air or in public
+    /// is skipped here and returned as a conflict (id, number of destructive
+    /// pairs) for the dream to report. The other path that ages memories out
+    /// (redundant-group merging, retention caps) is not touched by this.
+    #[cfg(test)]
     fn stage_prune(&self, engine: &mut ResonanceEngine, pairs: &[InterferencePair]) -> usize {
+        self.stage_prune_reported(engine, pairs).0
+    }
+
+    fn stage_prune_reported(
+        &self,
+        engine: &mut ResonanceEngine,
+        pairs: &[InterferencePair],
+    ) -> (usize, Vec<(Uuid, usize)>) {
         let per_pair = std::env::var("KANNAKA_PRUNE_PER_PAIR").as_deref() == Ok("1");
-        self.stage_prune_stepped(engine, pairs, per_pair)
+        let mut said = std::collections::HashMap::new();
+        let count = self.stage_prune_stepped(engine, pairs, per_pair, &mut said);
+        let mut said: Vec<(Uuid, usize)> = said.into_iter().collect();
+        said.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        (count, said)
     }
 
     fn stage_prune_stepped(
@@ -1229,6 +1253,7 @@ impl ConsolidationEngine {
         engine: &mut ResonanceEngine,
         pairs: &[InterferencePair],
         per_pair: bool,
+        said: &mut std::collections::HashMap<Uuid, usize>,
     ) -> usize {
         let mut count = 0;
         let dt = 1.0; // one consolidation time-step
@@ -1268,6 +1293,10 @@ impl ConsolidationEngine {
                     // ghost (amplitude already 0) renews its window every dream and defeats
                     // stage_compact_ghosts, so ghosts with a retained anti-phase neighbor
                     // never age out (mirrors memory.rs record_retrieval's != 0.0 guard).
+                    if mem.amplitude != 0.0 && crate::attribution::is_said(&mem.content) {
+                        *said.entry(*id).or_insert(0) += 1;
+                        continue; // her own words: reported, never dampened
+                    }
                     if !per_pair && !stepped.insert(*id) {
                         continue; // already took this pass's step
                     }
@@ -2865,7 +2894,7 @@ impl ConsolidationEngine {
         report.sync_order_improvement = order_improvement;
         self.stage_xi_repulsion(engine, &working_set);
         report.hallucinations_created = self.stage_hallucinate(engine, &working_set);
-        report.memories_pruned = self.stage_prune(engine, &pairs);
+        (report.memories_pruned, report.said_conflicts) = self.stage_prune_reported(engine, &pairs);
         report.memories_transferred = self.stage_transfer(engine);
         report.skip_links_created = self.stage_wire(engine, &pairs, &working_set);
 
@@ -2901,7 +2930,7 @@ impl ConsolidationEngine {
         report.clusters_synced = clusters_synced;
         report.sync_order_improvement = order_improvement;
         self.stage_xi_repulsion(engine, memory_ids);
-        report.memories_pruned = self.stage_prune(engine, &pairs);
+        (report.memories_pruned, report.said_conflicts) = self.stage_prune_reported(engine, &pairs);
         report.skip_links_created = self.stage_wire(engine, &pairs, memory_ids);
 
         report.duration_ms = start.elapsed().as_millis() as u64;
@@ -4484,7 +4513,7 @@ mod tests {
             "fixture: six per-pair steps must be enough to ghost, or the control below proves nothing"
         );
 
-        let pruned = eng.stage_prune_stepped(&mut engine, &pairs, false);
+        let pruned = eng.stage_prune_stepped(&mut engine, &pairs, false, &mut Default::default());
         let amp = |e: &ResonanceEngine, id: &Uuid| e.store.get(id).unwrap().unwrap().amplitude;
         assert!((amp(&engine, &hub) - one_step).abs() < 1e-5, "six pairs took {} not one step", amp(&engine, &hub));
         assert!((amp(&engine, &lone) - one_step).abs() < 1e-5);
@@ -4492,13 +4521,34 @@ mod tests {
         assert_eq!(pruned, 0);
 
         // A second pass is a second step: nights still compound.
-        eng.stage_prune_stepped(&mut engine, &pairs, false);
+        eng.stage_prune_stepped(&mut engine, &pairs, false, &mut Default::default());
         assert!((amp(&engine, &hub) - one_step * (1.0 - eng.destructive_penalty)).abs() < 1e-5);
 
         // Control: the old stepping ghosts the same memory in one pass.
         engine.store.get_mut(&hub).ok().flatten().unwrap().amplitude = AMPLITUDE_CEILING;
-        eng.stage_prune_stepped(&mut engine, &pairs, true);
+        eng.stage_prune_stepped(&mut engine, &pairs, true, &mut Default::default());
         assert_eq!(amp(&engine, &hub), 0.0);
+    }
+
+    #[test]
+    fn what_she_said_is_reported_as_a_conflict_and_never_dampened() {
+        let mut engine = make_engine();
+        let said = insert_with_phase_and_layer(
+            &mut engine, "[Provenance: said on air on Kannaka Radio at 2026-12-03] the tile printed", 0.0, 0);
+        let heard = insert_with_phase_and_layer(&mut engine, "[Provenance: heard from a visitor] the tile printed", 0.0, 0);
+        let a = insert_with_phase_and_layer(&mut engine, "anti-phase neighbour a", 3.14, 0);
+        let b = insert_with_phase_and_layer(&mut engine, "anti-phase neighbour b", 3.14, 0);
+        for id in [said, heard] {
+            engine.store.get_mut(&id).ok().flatten().unwrap().amplitude = 1.0;
+        }
+        let d = |x, y| InterferencePair { id_a: x, id_b: y, similarity: 0.9, kind: Interference::Destructive };
+        let pairs = vec![d(said, a), d(said, b), d(heard, a)];
+        let eng = ConsolidationEngine::default();
+        let (_, conflicts) = eng.stage_prune_reported(&mut engine, &pairs);
+        assert_eq!(engine.store.get(&said).unwrap().unwrap().amplitude, 1.0);
+        assert_eq!(conflicts, vec![(said, 2)]);
+        // Control: the same label on something she did not say is dampened.
+        assert!(engine.store.get(&heard).unwrap().unwrap().amplitude < 1.0);
     }
 
     #[test]
