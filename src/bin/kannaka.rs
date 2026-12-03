@@ -5054,8 +5054,10 @@ fn main() {
                 }
             }
             let envelope = args[command_start..].iter().any(|a| a == "--envelope");
-            let report = sys.observe();
-            let mut clusters = report.clusters.clusters.clone();
+            // Only the cluster section is printed, so only it is computed:
+            // `observe()` builds it with this same call, after an assessment
+            // and four other sections this command never reads.
+            let mut clusters = sys.cluster_report().clusters;
             if !with_members {
                 for c in &mut clusters {
                     c.member_ids.clear();

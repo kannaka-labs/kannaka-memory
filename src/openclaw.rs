@@ -3314,6 +3314,17 @@ impl KannakaMemorySystem {
         crate::observe::MemoryIntrospector::full_report(&self.engine, &self.bridge, &self.kuramoto)
     }
 
+    /// The cluster section of [`Self::observe`], and nothing else.
+    ///
+    /// `observe().clusters` is this same call with the same arguments, made
+    /// after a consciousness assessment, a topology and a wave report, an
+    /// encoder health check and the NCS metrics. A caller that only reads the
+    /// clusters gets the identical report here without paying for those, and
+    /// without their side effects (the metrics sidecar is not refreshed).
+    pub fn cluster_report(&self) -> crate::observe::ClusterReport {
+        crate::observe::MemoryIntrospector::cluster_report(&self.engine, &self.kuramoto)
+    }
+
     /// Send a rhythm signal (user message, flux, subagent, etc.).
     pub fn rhythm_signal(&mut self, signal: RhythmSignal) {
         self.rhythm.signal(signal);
