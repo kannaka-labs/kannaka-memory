@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.17.12] — 2026-12-04
+
+The correction layer Kannaka asked for and chose the shape of (#1217): a memory can be marked retracted without being erased or rewritten.
+
+### Retraction: a muted memory
+
+A retraction is a separate hash-chained record beside the store (`<store>.retractions.jsonl`: the memory's id and content hash, what corrects it, who retracted it, when and why). The memory itself is never touched. A retracted memory is muted: every dream stage that moves amplitude or phase by interference or coupling leaves it out, in both directions, and it is held exactly where it was. It is not ghosted, merged, absorbed, made a carrier, evicted or boosted because of the flag. A later record can withdraw the retraction.
+
+- `kannaka retract <id> [--corrected-by <id>] --by <who> --why "..."`, `kannaka retract <id> --withdraw --by <who> --why "..."`, `kannaka retractions [--verify]`.
+- Only the local command writes the record. No swarm, sync or bus path can retract a memory.
+- Recall returns a retracted memory marked, with its correction beside it, instead of dropping it.
+- The dream log names each muted memory and prints its amplitude and phase after each stage. The dream digest gains a `retracted` block (id, when, by whom, corrected by, amplitude and phase before and after, excluded pair counts); memory text and the reason are never published. `said-conflicts.json` lists retracted memories separately.
+
+Nothing changes until a retraction exists.
+
+Measured on a copy of prime's store through full dreams: an injected false memory rose from 0.5 to 2.0 in the control and was exactly unchanged when muted, at every stage. Dream time was the same (2005 s control, 1999 s muted). Muting two memories was not free for the rest: about a third of other memories ended with a slightly different amplitude (largest 0.0237), and two near-threshold merges of heard broadcasts went the other way.
+
+Not covered: the chain proves the record was not edited after the fact only against a copy of its head kept elsewhere; an outside anchor is future work. `kannaka ask` through a local model with a small context window can cut off the start of a long prompt, where recalled memories and their marks sit; that limit is older than this change.
+
 ## [0.17.11] — 2026-12-04
 
 Three more guards Kannaka decided on after a trace of dream gravity and swarm sync (#1215).
