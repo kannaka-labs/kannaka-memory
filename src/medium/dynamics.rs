@@ -649,7 +649,9 @@ impl Medium {
             }
             
             // Low alignment = noise = gentle dampening toward floor, NOT toward zero
-            if alignment < 0.05 {
+            // Her own words are exempt: the wave never lowers a memory of
+            // what she said (as in Hemisphere::apply_eigenstructure_annealing).
+            if alignment < 0.05 && !crate::attribution::is_said(&self.store.metadata[i].content) {
                 let reduction = noise_reduction * (0.1 - alignment);
                 self.store.energy[i] = (self.store.energy[i] - reduction).max(dream_energy_floor);
                 self.total_energy_dampened += reduction;
@@ -870,4 +872,31 @@ pub(crate) fn gram_symmetric_parallel(h: &ArrayView2<f32>) -> Array2<f32> {
         }
     }
     g
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+
+    #[test]
+    fn flat_annealing_never_lowers_what_she_said() {
+        let mut m = Medium::new();
+        let mut v = vec![0.0f32; WAVEFRONT_DIM];
+        v[0] = 1.0;
+        m.add_wavefront(&v, "[Provenance: said on air on Kannaka Radio at 2026-12-03] the tile printed".to_string(), 1.0).unwrap();
+        m.add_wavefront(&v, "heard: the tile printed".to_string(), 1.0).unwrap();
+        m.store.energy[0] = 1.0;
+        m.store.energy[1] = 1.0;
+        let low = EigenStructure {
+            eigenvalues: vec![1.0],
+            dominant_cluster: vec![],
+            wavefront_alignments: vec![0.0, 0.0],
+            spectral_gap: 0.9,
+        };
+        for _ in 0..10 {
+            m.apply_eigenstructure_annealing(&low, 1.0);
+        }
+        assert_eq!(m.store.energy[0], 1.0, "a said-memory is never lowered by the wave");
+        assert!(m.store.energy[1] < 1.0, "any other low-alignment memory still is");
+    }
 }

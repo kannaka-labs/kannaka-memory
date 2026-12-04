@@ -1216,8 +1216,13 @@ impl Medium {
                 self.store.phase[neighbor_idx] += phase_nudge;
 
                 // Also apply a small energy boost to coherent neighbors
+                // 1.5 limits the boost only: a neighbour already above it is
+                // left where it is, never brought down.
                 let neighbor_energy_boost = coupling_strength * 0.5;
-                self.store.energy[neighbor_idx] = (self.store.energy[neighbor_idx] + neighbor_energy_boost).min(1.5);
+                let neighbor_energy = self.store.energy[neighbor_idx];
+                if neighbor_energy < 1.5 {
+                    self.store.energy[neighbor_idx] = (neighbor_energy + neighbor_energy_boost).min(1.5);
+                }
             }
         }
 
@@ -1389,5 +1394,36 @@ mod sidecar_tests {
         assert_eq!(read(&path).total_memories, 42);
         let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(leftovers, 1, "the atomic write must leave no temp file");
+    }
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    // 1.5 limits the neighbour boost; it is not a ceiling a recall pulls
+    // stronger memories down to.
+    #[test]
+    fn the_recall_boost_never_lowers_a_neighbour() {
+        let mut m = Medium::new();
+        let mut v = vec![0.0f32; WAVEFRONT_DIM];
+        v[0] = 1.0;
+        for name in ["observed", "above the limit", "just below", "well below"] {
+            m.add_wavefront(&v, name.to_string(), 1.0).unwrap();
+        }
+        for i in 0..4 {
+            m.store.phase[i] = 0.0;
+        }
+        m.store.energy[0] = 1.0;
+        m.store.energy[1] = 1.9;
+        m.store.energy[2] = 1.45;
+        m.store.energy[3] = 1.0;
+
+        // Intensity 4 is a neighbour boost of 0.1 at full coherence.
+        assert!(m.observe_wavefront_inner(0, 4.0));
+
+        assert_eq!(m.store.energy[1], 1.9, "a neighbour above 1.5 is left where it is");
+        assert_eq!(m.store.energy[2], 1.5, "the boost stops at 1.5");
+        assert!((m.store.energy[3] - 1.1).abs() < 1e-4, "got {}", m.store.energy[3]);
     }
 }

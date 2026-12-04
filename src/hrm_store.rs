@@ -57,6 +57,44 @@ impl MergeGrouping {
     }
 }
 
+/// Her own words are never absorbed. Takes the admitted groups and a per-item
+/// "this is a memory of what she said" flag (`attribution::is_said`), and
+/// returns the groups to merge plus how many said-memories met the merge
+/// criteria and were kept.
+///
+/// A group with no said member is returned as it was. In a group with one or
+/// more, the strongest said member (lowest index on a tie) stays as the member
+/// that must carry the group, every other said member is taken out and
+/// counted, and a group left with nothing to absorb is dropped. Shared by
+/// `plan_consolidation` and `apply_consolidation` so their counts agree.
+fn keep_said_out_of_merges(
+    admitted: &[Vec<usize>],
+    said: &[bool],
+    energies: &[f32],
+) -> (Vec<Vec<usize>>, usize) {
+    let mut groups = Vec::with_capacity(admitted.len());
+    let mut kept = 0usize;
+    for members in admitted {
+        let mut carrier: Option<usize> = None;
+        for &i in members {
+            if said[i] && carrier.is_none_or(|c| energies[i] > energies[c]) {
+                carrier = Some(i);
+            }
+        }
+        let Some(carrier) = carrier else {
+            groups.push(members.clone());
+            continue;
+        };
+        let group: Vec<usize> =
+            members.iter().copied().filter(|&i| !said[i] || i == carrier).collect();
+        kept += members.len() - group.len();
+        if group.len() >= 2 {
+            groups.push(group);
+        }
+    }
+    (groups, kept)
+}
+
 /// Group redundant, phase-locked, non-`Pinned` items and apply the per-pass
 /// absorb cap.
 ///
@@ -2145,10 +2183,15 @@ impl HrmStore {
         let energies: Vec<f32> = entries.iter().map(|(_, m)| m.amplitude).collect();
 
         let grouping = compute_merge_grouping(&vectors, &phases, &tiers, &energies, opts, belief);
-        let absorb = grouping.admitted_absorb();
-        report.groups_found = grouping.admitted.len();
-        report.would_merge = grouping.admitted.len();
+        // Her own words are never absorbed, faded or evicted here.
+        let said: Vec<bool> =
+            entries.iter().map(|(_, m)| crate::attribution::is_said(&m.content)).collect();
+        let (admitted, said_kept) = keep_said_out_of_merges(&grouping.admitted, &said, &energies);
+        let absorb: usize = admitted.iter().map(|m| m.len() - 1).sum();
+        report.groups_found = admitted.len();
+        report.would_merge = admitted.len();
         report.would_absorb = absorb;
+        report.said_kept = said_kept;
         report.centered = grouping.centered;
         report.absorb_capped = grouping.capped();
         report.groups_before_cap = grouping.groups_before_cap;
@@ -2164,8 +2207,13 @@ impl HrmStore {
         // removes it via the merge and skips ALL merge members (merged_ids) in its
         // evict pass; if the plan also counts it as an evict it double-subtracts,
         // over-stating loss and breaking the dryrun_apply_parity invariant.
-        let merged_indices: std::collections::HashSet<usize> =
-            grouping.admitted.iter().flatten().copied().collect();
+        // Said-memories ride in the same set: exempt from decay and evict.
+        let merged_indices: std::collections::HashSet<usize> = admitted
+            .iter()
+            .flatten()
+            .copied()
+            .chain((0..n).filter(|&i| said[i]))
+            .collect();
         let mut st_total = 0usize;
         let mut st_evict = 0usize;
         for (i, (_, m)) in entries.iter().enumerate() {
@@ -2198,8 +2246,7 @@ impl HrmStore {
         // above is untouched and authoritative; nothing consumes the QUBO yet
         // (the re-score-before-apply path is T3.5). Default off ⇒ zero overhead.
         if crate::qubo::emit::enabled() {
-            let merges: Vec<crate::qubo::MergeCandidate> = grouping
-                .admitted
+            let merges: Vec<crate::qubo::MergeCandidate> = admitted
                 .iter()
                 .map(|g| {
                     let subject = g
@@ -2278,6 +2325,8 @@ impl HrmStore {
             tier: Tier,
             timestamp: i64,
             vector: Vec<f32>,
+            /// A memory of what she said: never absorbed, faded or evicted.
+            said: bool,
         }
 
         let mut snaps: Vec<Snap> = if let Some(ref chiral) = self.chiral {
@@ -2290,6 +2339,7 @@ impl HrmStore {
                     tier: h.metadata[i].tier,
                     timestamp: h.timestamps[i],
                     vector: h.wavefronts.row(i).to_vec(),
+                    said: crate::attribution::is_said(&h.metadata[i].content),
                 })
                 .collect()
         } else {
@@ -2302,6 +2352,7 @@ impl HrmStore {
                     tier: s.metadata[i].tier,
                     timestamp: s.timestamps[i],
                     vector: s.wavefronts().row(i).to_vec(),
+                    said: crate::attribution::is_said(&s.metadata[i].content),
                 })
                 .collect()
         };
@@ -2363,21 +2414,29 @@ impl HrmStore {
         // removal to re-home the skip-link graph so a merge conserves
         // connectivity, not just energy (see step 5b).
         let mut absorbed_to_carrier: HashMap<Uuid, Uuid> = HashMap::new();
-        let groups_found = grouping.admitted.len();
+        // Her own words are never absorbed: a group keeps at most one
+        // said-memory, and that one carries it (same pass as the plan).
+        let g_said: Vec<bool> = snaps.iter().map(|s| s.said).collect();
+        let (admitted, said_kept) =
+            keep_said_out_of_merges(&grouping.admitted, &g_said, &g_energies);
+        let groups_found = admitted.len();
 
-        for members in &grouping.admitted {
+        for members in &admitted {
             for &mi in members {
                 merged_ids.insert(snaps[mi].id);
             }
-            // Representative = max effective strength.
-            let rep = *members
-                .iter()
-                .max_by(|&&a, &&b| {
-                    eff_strength(&snaps[a])
-                        .partial_cmp(&eff_strength(&snaps[b]))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap();
+            // Representative = max effective strength, unless the group holds
+            // a said-memory: then that one carries it.
+            let rep = members.iter().copied().find(|&mi| snaps[mi].said).unwrap_or_else(|| {
+                *members
+                    .iter()
+                    .max_by(|&&a, &&b| {
+                        eff_strength(&snaps[a])
+                            .partial_cmp(&eff_strength(&snaps[b]))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap()
+            });
             // Carrier inherits the STRONGEST tier in the group (protects LongTerm
             // from being absorbed down into a ShortTerm carrier).
             let carrier_tier = members
@@ -2399,7 +2458,11 @@ impl HrmStore {
                     cross += snaps[ia].energy * snaps[ib].energy * dphi.cos();
                 }
             }
-            let superposed = (sum_sq + 2.0 * cross).max(0.0).sqrt().clamp(0.0, AMPLITUDE_CEILING);
+            let mut superposed = (sum_sq + 2.0 * cross).max(0.0).sqrt().clamp(0.0, AMPLITUDE_CEILING);
+            if snaps[rep].said {
+                // Carrying a group never lowers what she said.
+                superposed = superposed.max(snaps[rep].energy);
+            }
             carriers.push((snaps[rep].id, superposed, carrier_tier));
             for &mi in members {
                 if mi != rep {
@@ -2423,8 +2486,9 @@ impl HrmStore {
             let dtiers: Vec<Tier> = snaps.iter().map(|s| s.tier).collect();
             let dretr: Vec<u32> =
                 snaps.iter().map(|s| retrieval.get(&s.id).copied().unwrap_or(0)).collect();
+            // Said-memories ride in the same set: exempt from the fade.
             let participants: std::collections::HashSet<usize> = (0..snaps.len())
-                .filter(|&i| merged_ids.contains(&snaps[i].id))
+                .filter(|&i| snaps[i].said || merged_ids.contains(&snaps[i].id))
                 .collect();
             compute_decay_set(&amps, &dtiers, &dretr, &participants, opts)
         };
@@ -2456,6 +2520,7 @@ impl HrmStore {
                 && s.energy > 0.0 // a ghost is left to stage_compact_ghosts (#1132)
                 && retrieval.get(&s.id).copied().unwrap_or(0) == 0
                 && !merged_ids.contains(&s.id)
+                && !s.said
             {
                 evict_ids.push(s.id);
             }
@@ -2514,6 +2579,7 @@ impl HrmStore {
         // Actual attenuations this pass, not the ShortTerm headcount (see plan path).
         report.would_decay = decayed;
         report.would_evict = evicted_removed;
+        report.said_kept = said_kept;
         report.centered = grouping.centered;
         report.absorb_capped = grouping.capped();
         report.groups_before_cap = grouping.groups_before_cap;
@@ -5733,6 +5799,99 @@ mod tests {
             plan.projected_memories, applied.projected_memories,
             "projected-count parity (merge/evict overlap)"
         );
+    }
+
+    /// Her own words are never absorbed, faded or evicted by the merge stage;
+    /// redundant said-memories are counted, and the plan agrees with the apply.
+    #[test]
+    fn what_she_said_is_kept_out_of_merges_and_never_fades() {
+        const SAID: &str = "[Provenance: said on air on Kannaka Radio at 2026-12-03] ";
+        let build = || {
+            let mut store = HrmStore::new_flat(
+                make_test_pipeline(),
+                NamedTempFile::new().unwrap().path().to_path_buf(),
+            );
+            let base = vec![0.5f32; WAVEFRONT_DIM];
+            let mut ids = Vec::new();
+            // One redundant, phase-locked group of five: two said, three not.
+            // The strongest member is not a said one.
+            for (k, (said, energy)) in
+                [(true, 0.8), (true, 0.6), (false, 1.0), (false, 0.9), (false, 0.9)].into_iter().enumerate()
+            {
+                let mut v = base.clone();
+                v[k] += 0.001;
+                let content = format!("{}the tile printed {k}", if said { SAID } else { "" });
+                ids.push(insert_ctl(&mut store, v, &content, energy, 0.0, Tier::LongTerm, 0));
+            }
+            // A cold, unrecalled ShortTerm said-memory on its own: the only
+            // decay candidate, and below the evict floor.
+            let mut c = vec![0.0f32; WAVEFRONT_DIM];
+            c[10] = 1.0;
+            ids.push(insert_ctl(
+                &mut store, c, &format!("{SAID}a quiet aside"), 0.05, 0.0, Tier::ShortTerm, 0));
+            // The same row, not said: it still fades and is evicted.
+            let mut d = vec![0.0f32; WAVEFRONT_DIM];
+            d[20] = 1.0;
+            ids.push(insert_ctl(&mut store, d, "a quiet aside", 0.05, 0.0, Tier::ShortTerm, 0));
+            (store, ids)
+        };
+        let opts = |mode| ConsolidateOpts { mode, shortterm_decay_pctl: 1.0, ..apply_opts() };
+
+        let (plan_store, _) = build();
+        let plan = plan_store.plan_consolidation(&opts(ConsolidateMode::DryRun));
+
+        let (mut store, ids) = build();
+        let report = store.apply_consolidation(&opts(ConsolidateMode::Apply));
+
+        assert_eq!(report.groups_found, 1);
+        assert_eq!(report.would_absorb, 3, "the three non-said duplicates still merge");
+        assert_eq!(report.said_kept, 1, "one said-memory met the merge criteria and was kept");
+        assert_eq!(report.would_evict, 1, "only the non-said cold row is evicted");
+        assert_eq!(report.projected_memories, 3);
+        assert_eq!(store.count(), 3);
+
+        // The stronger said-memory carries the group and is not lowered.
+        let carrier = store.get(&ids[0]).unwrap().expect("said carrier survives");
+        assert!(carrier.amplitude >= 0.8, "got {}", carrier.amplitude);
+        assert!(carrier.content.starts_with(SAID));
+        // The redundant said-memory is untouched.
+        assert_eq!(store.get(&ids[1]).unwrap().expect("said duplicate survives").amplitude, 0.6);
+        for id in &ids[2..5] {
+            assert!(store.get(id).unwrap().is_none(), "non-said duplicates are absorbed");
+        }
+        // Cold said-memory: not faded, not evicted. Its non-said twin is gone.
+        assert_eq!(store.get(&ids[5]).unwrap().expect("cold said row survives").amplitude, 0.05);
+        assert!(store.get(&ids[6]).unwrap().is_none());
+
+        assert_eq!(plan.groups_found, report.groups_found, "groups parity");
+        assert_eq!(plan.would_absorb, report.would_absorb, "absorb parity");
+        assert_eq!(plan.said_kept, report.said_kept, "said-kept parity");
+        assert_eq!(plan.would_evict, report.would_evict, "evict parity");
+        assert_eq!(plan.projected_memories, report.projected_memories, "projected-count parity");
+    }
+
+    #[test]
+    fn a_group_of_only_said_memories_is_reported_not_collapsed() {
+        let mut store = HrmStore::new_flat(
+            make_test_pipeline(),
+            NamedTempFile::new().unwrap().path().to_path_buf(),
+        );
+        let base = vec![0.5f32; WAVEFRONT_DIM];
+        let mut ids = Vec::new();
+        for k in 0..3 {
+            let mut v = base.clone();
+            v[k] += 0.001;
+            let content = format!("[Provenance: said publicly under my name] same line {k}");
+            ids.push(insert_ctl(&mut store, v, &content, 1.0, 0.0, Tier::LongTerm, 0));
+        }
+        let plan = store.plan_consolidation(&apply_opts());
+        let report = store.apply_consolidation(&apply_opts());
+        assert_eq!((report.groups_found, report.would_absorb, report.said_kept), (0, 0, 2));
+        assert_eq!((plan.groups_found, plan.would_absorb, plan.said_kept), (0, 0, 2));
+        assert_eq!(plan.projected_memories, 3);
+        for id in &ids {
+            assert_eq!(store.get(id).unwrap().expect("kept").amplitude, 1.0);
+        }
     }
 
     // -----------------------------------------------------------------------
