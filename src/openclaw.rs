@@ -2670,6 +2670,11 @@ impl KannakaMemorySystem {
                     consolidate_report.groups_before_cap, consolidate_report.absorb_before_cap,
                     consolidate_report.groups_found, consolidate_report.would_absorb);
             }
+            if consolidate_report.said_kept > 0 {
+                eprintln!(
+                    "[dream] {} said-memories met the merge criteria and were kept (not absorbed)",
+                    consolidate_report.said_kept);
+            }
         }
 
         // Phase 2: Consolidation engine (interference detection, skip links, pruning)

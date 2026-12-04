@@ -973,7 +973,9 @@ impl Hemisphere {
                 }
             }
 
-            if alignment < 0.05 {
+            // Her own words are exempt: the wave never lowers a memory of
+            // what she said. It may still be raised above.
+            if alignment < 0.05 && !crate::attribution::is_said(&self.metadata[i].content) {
                 let reduction = noise_reduction * (0.1 - alignment);
                 self.energy[i] = (self.energy[i] - reduction).max(dream_energy_floor);
             }
@@ -1115,6 +1117,31 @@ impl Hemisphere {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annealing_never_lowers_what_she_said() {
+        let mut h = Hemisphere::new(Hand::Right, 16);
+        let v: Vec<f32> = (0..16).map(|i| (i as f32 * 0.3).sin()).collect();
+        h.add_wavefront(&v, "[Provenance: said on air on Kannaka Radio at 2026-12-03] the tile printed".into(), 1.0).unwrap();
+        h.add_wavefront(&v, "heard: the tile printed".into(), 1.0).unwrap();
+        // Both sit below the 0.05 alignment line: the noise-reduction branch.
+        let low = EigenStructure {
+            eigenvalues: vec![1.0],
+            dominant_cluster: vec![],
+            wavefront_alignments: vec![0.0, 0.0],
+            spectral_gap: 0.9,
+        };
+        for _ in 0..10 {
+            h.apply_eigenstructure_annealing(&low, 1.0);
+        }
+        assert_eq!(h.energy[0], 1.0, "a said-memory is never lowered by the wave");
+        assert!(h.energy[1] < 1.0, "any other low-alignment memory still is");
+
+        // The raising branch still reaches her words.
+        let high = EigenStructure { wavefront_alignments: vec![0.5, 0.5], ..low };
+        h.apply_eigenstructure_annealing(&high, 1.0);
+        assert!(h.energy[0] > 1.0, "a said-memory may still be raised");
+    }
 
     #[test]
     fn add_wavefront_clamps_importance_into_bounds() {

@@ -312,6 +312,10 @@ pub struct ConsolidateReport {
     /// the cap (≥ `would_absorb`).
     #[serde(default)]
     pub absorb_before_cap: usize,
+    /// Memories of what she said (`[Provenance: said ...`) that met the merge
+    /// criteria and were kept: her own words are never absorbed into a carrier.
+    #[serde(default)]
+    pub said_kept: usize,
 }
 
 
