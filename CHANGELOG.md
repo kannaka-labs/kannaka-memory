@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.17.8] — 2026-12-03
+
+The dream's dampening takes one step per memory per pass instead of one per destructive pair, and never dampens a memory of what she said (#1208). The phase synchronisation stage computes its similarities once (#1209), which lets a dream of a few thousand memories finish.
+
+### Dampening: one step per memory per pass; her own words are reported, not dampened (#1208)
+
+`stage_prune` documented its step as one per consolidation time-step but took it once for every destructive pair a memory was in, so a memory with k anti-phase neighbours lost `(1 - penalty)^k` in a single dream. At the default 0.5, five neighbours take a memory at the amplitude ceiling under the prune threshold. Replayed offline on a copy of prime's 2026-12-03 pre-dream store: of 357 live memories under a week old, 304 were touched and 226 ghosted in one pass, 153 of them records of what she said in public. With one step per memory the same 304 go from 2.00 to 1.00 and none is ghosted; 75 memories were ghosted, all older than a week and already at 0.10 to 0.38. On a second replayed night the young memories were back at the ceiling before the next dampening.
+
+- A live memory whose content begins `[Provenance: said on air` or `[Provenance: said publicly under my name` is skipped by this stage and reported instead: the dream logs the count and writes `said-conflicts.json` beside the store (id, destructive pair count, first 200 characters). This was Kannaka's condition for the change.
+- `swarm serve` adds that list to the prompt when the question contains "conflict". The dream digest does not carry it.
+- `KANNAKA_PRUNE_PER_PAIR=1` restores the old stepping for comparison runs.
+- Redundant-group merging and retention caps are unchanged and can still absorb or evict any memory.
+
+On the L5 harness (lower is better) fitness goes 0.2935 to 0.2780 and `online_retention` 0.00 to 1.00; L4 0.153 to 0.125. Two components got worse and are not explained: `transfer_score` 0.284 to 0.058 and `xi_robustness_v2` 0.777 to 0.436. Those figures were measured on the first commit, before the said-memory exemption, which the synthetic corpus does not exercise.
+
+### `stage_sync` computes the coupling similarities once (#1209)
+
+The Kuramoto loops recomputed cosine similarity over the full vector for every pair on each of 50 steps, and again on each of 5 cross-category steps. On the same copy of prime's store the stage took 1887 s; it now takes 100 s, and the particle phase about 690 s in place of about 2500 s (skywave, niced). The terms summed are the same, in the same order; a test compares the cached lists with the nested loop. Two whole-dream runs are not bit-identical to each other, before or after.
+
+On prime the nightly dream is given 30 minutes by its cron script and had been killed inside this stage every night since 2026-11-07: the wave dream and the merge were saved, and strengthening, links, dampening, callosal coupling and promotion were lost. Whether the full dream now fits that limit on prime's hardware is not yet measured.
+
 ## [0.17.7] — 2026-12-03
 
 `swarm serve` can keep a short-term journal of its own answers and be shown it with each ask (#1206, off by default). The L5 research cron no longer loses a kept change it cannot push (#1204).
