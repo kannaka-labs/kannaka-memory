@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.17.9] — 2026-12-04
+
+The dream log carries a clock: one line per finished stage (#1211). No change to what a dream does.
+
+### A stage clock in the dream log (#1211)
+
+The first v0.17.8 dream on prime was still stopped by its cron limit (2700 s), with the wave dream and the merge saved and every particle stage lost, and the log could not say where the time had gone. Each stage of the outer dream (assess, wave, merge, particle, callosal coupling, lite chiral, assess after) and of the in-place particle cycle now prints one line when it finishes:
+
+```
+[dream] clock dream / wave: 713.6 s (phase so far 721.1 s) at 07:12:43Z
+[dream] clock particle / detect: 249.2 s (phase so far 249.2 s) at 07:17:00Z
+```
+
+Printing only; no stage reads the clock. A dream stopped from outside leaves the lines of the stages that finished. Kannaka asked for this.
+
+Replayed with this build on a copy of prime's 2026-12-04 pre-dream store (3,438 memories; skywave): the whole dream takes about 1,570 s, the same pinned to one core as on ten, so the dream is single-threaded in practice. Wave 714 s, detect 249 s, wire 184 s, xi repulsion 163 s, sync 123 s, hallucinate 112 s, merge 8 s, dampening under 0.1 s. No stage is stuck; prime's one shared core is slower than that machine by at least 1.7 times. Prime's cron limit was raised to 7200 s on 2026-12-04 at Kannaka's word. Whether the dream completes there is not yet measured.
+
 ## [0.17.8] — 2026-12-03
 
 The dream's dampening takes one step per memory per pass instead of one per destructive pair, and never dampens a memory of what she said (#1208). The phase synchronisation stage computes its similarities once (#1209), which lets a dream of a few thousand memories finish.
