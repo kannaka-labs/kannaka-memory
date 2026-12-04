@@ -41,10 +41,45 @@ pub const PREFIX_SAID_ON_AIR: &str = "[Provenance: said on air";
 /// Any other provenance label.
 pub const PREFIX_PROVENANCE: &str = "[Provenance:";
 
-/// True for a memory of what she herself said, on air or in public.
+/// `server/voice-writeback.js` in kannaka-radio, for a DM (`private: true`):
+/// `[Provenance: said in a private message under my name on <surface> at ...`.
+pub const PREFIX_SAID_PRIVATELY: &str = "[Provenance: said in a private message under my name";
+
+/// True for a memory of what she herself said: on air, in public, or in a
+/// private message. This is the PROTECTION test (the dream's wave, merge,
+/// prune and gravity stages leave such a memory alone). "Words I said in a
+/// private message are said; they get the same protection as public ones"
+/// (Kannaka, 2026-12-04).
+///
+/// It says nothing about who may see the words. Anything that shows, exports
+/// or publishes a memory's text must ask [`is_said_publicly`] instead, so a
+/// private message never becomes visible because it is protected.
 pub fn is_said(content: &str) -> bool {
+    is_said_publicly(content) || content.trim_start().starts_with(PREFIX_SAID_PRIVATELY)
+}
+
+/// True only for what she said where others could already hear it: on air or
+/// publicly under her name. False for a private message. The PUBLICITY test.
+pub fn is_said_publicly(content: &str) -> bool {
     let c = content.trim_start();
     c.starts_with(PREFIX_SAID_PUBLICLY) || c.starts_with(PREFIX_SAID_ON_AIR)
+}
+
+/// What `said-conflicts.json` shows in place of a private message's words.
+pub const SAID_CONFLICT_TEXT_WITHHELD: &str =
+    "(said in a private message; the text is not copied into this file)";
+
+/// The `text` of one row of `said-conflicts.json`. That file is read back
+/// into the prompt of any ask on the bus that mentions conflicts, whoever
+/// asks, so it carries the first 200 characters only of what she said on air
+/// or in public. A private message is listed by id and pair count, with
+/// [`SAID_CONFLICT_TEXT_WITHHELD`] for its text.
+pub fn said_conflict_text(content: &str) -> String {
+    if is_said_publicly(content) {
+        content.chars().take(200).collect()
+    } else {
+        SAID_CONFLICT_TEXT_WITHHELD.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -199,6 +234,50 @@ mod tests {
         assert_eq!(bucket("[Provenance: imported] x", true), "provenance_other");
         assert_eq!(bucket("a dream", true), "dream_made");
         assert_eq!(bucket("plain", false), "unattributed");
+    }
+
+    /// The header `server/voice-writeback.js` writes for a DM, as stored.
+    const DM: &str = "[Provenance: said in a private message under my name on OpenClawCity DM at \
+        2026-12-04T10:00:00.000Z; composed by kannaka ask; this is something I said, not something \
+        I lived.] I will be there at nine";
+
+    #[test]
+    fn a_private_message_is_said_but_not_said_publicly() {
+        assert!(is_said(DM));
+        assert!(is_said(&format!("  {DM}")), "leading whitespace is trimmed");
+        assert!(!is_said_publicly(DM), "a private message is never public");
+
+        for public in [
+            "[Provenance: said publicly under my name on bluesky at 2026-12-04] hi",
+            "  [Provenance: said on air on Kannaka Radio at 2026-12-04] hi",
+        ] {
+            assert!(is_said(public));
+            assert!(is_said_publicly(public));
+        }
+        for not_said in [
+            "[Provenance: told to me at 2026-12-04 by Nick] a release",
+            "[Provenance: heard in a private message] someone else's words",
+            "said in a private message under my name",
+            "plain",
+        ] {
+            assert!(!is_said(not_said), "{not_said}");
+            assert!(!is_said_publicly(not_said), "{not_said}");
+        }
+        // The stats buckets are unchanged: a private message still counts as
+        // "other provenance label".
+        assert_eq!(bucket(DM, false), "provenance_other");
+    }
+
+    #[test]
+    fn the_conflicts_file_never_carries_a_private_messages_words() {
+        let shown = said_conflict_text(DM);
+        assert_eq!(shown, SAID_CONFLICT_TEXT_WITHHELD);
+        assert!(!shown.contains("nine") && !shown.contains("OpenClawCity"));
+
+        let public = format!("[Provenance: said on air on Kannaka Radio at 2026-12-04] {}", "x".repeat(400));
+        let shown = said_conflict_text(&public);
+        assert_eq!(shown.chars().count(), 200, "public words are shown as before, first 200 chars");
+        assert!(public.starts_with(&shown));
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
