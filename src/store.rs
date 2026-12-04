@@ -362,6 +362,31 @@ pub trait MediumBackend: Send + Sync {
     /// reactivation survives even though those processes never persist the .hrm.
     fn flush_reactivation(&self) {}
 
+    /// Retraction (`crate::retraction`): whether the row `id` is muted — a
+    /// retracted memory, one of its facet rows, or a left twin of those.
+    /// Stores without retractions mute nothing.
+    fn is_muted(&self, _id: &Uuid) -> bool {
+        false
+    }
+
+    /// How many rows are muted. Zero means every retraction gate is a no-op.
+    fn muted_count(&self) -> usize {
+        0
+    }
+
+    /// The retracted memory ids (not their facet or twin rows), ascending.
+    fn retracted_ids(&self) -> Vec<Uuid> {
+        Vec::new()
+    }
+
+    /// The retraction in force for `id`, if any.
+    fn retraction_of(&self, _id: &Uuid) -> Option<crate::retraction::Active> {
+        None
+    }
+
+    /// Re-read the retractions sidecar if it changed. Default no-op.
+    fn refresh_retractions(&mut self) {}
+
     /// ADR-0036 Phase 1: count a recall hit on `id` (`retrieval_count`,
     /// `updated_at`). #977: the default reaches the memory through `get_mut`,
     /// which dirties the whole store; HrmStore overrides it so a recall
@@ -397,12 +422,25 @@ pub trait MediumBackend: Send + Sync {
 /// HashMap-backed reference implementation with brute-force cosine similarity.
 pub struct TestMedium {
     memories: HashMap<Uuid, HyperMemory>,
+    /// Rows muted for a test of the retraction gates.
+    muted: std::collections::HashSet<Uuid>,
 }
 
 impl TestMedium {
     pub fn new() -> Self {
         Self {
             memories: HashMap::new(),
+            muted: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Mute (`true`) or unmute a row, as a retraction and its withdrawal do
+    /// on a real store.
+    pub fn set_muted(&mut self, id: Uuid, muted: bool) {
+        if muted {
+            self.muted.insert(id);
+        } else {
+            self.muted.remove(&id);
         }
     }
 }
@@ -460,6 +498,14 @@ impl MediumBackend for TestMedium {
 
     fn count(&self) -> usize {
         self.memories.len()
+    }
+
+    fn is_muted(&self, id: &Uuid) -> bool {
+        self.muted.contains(id)
+    }
+
+    fn muted_count(&self) -> usize {
+        self.muted.len()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

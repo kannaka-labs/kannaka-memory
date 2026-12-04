@@ -68,6 +68,10 @@ impl Medium {
     /// Use after dream over-dampening or migration to restore field potential.
     pub fn reset_energies(&mut self, target: f32) {
         for i in 0..self.wavefront_count() {
+            // Retraction: a muted row keeps the amplitude it had.
+            if self.muted.contains(&self.store.metadata[i].id) {
+                continue;
+            }
             self.store.energy[i] = target;
         }
     }
@@ -204,7 +208,12 @@ impl Medium {
         };
 
         // Compute dot products between new vector and all existing wavefronts
+        let muted = self.muted_mask();
         for i in 0..self.wavefront_count() {
+            // Retraction: a new memory does not raise or lower a muted row.
+            if muted.as_ref().is_some_and(|m| m[i]) {
+                continue;
+            }
             let existing_vector = self.store.wavefronts().row(i);
 
             let dot_product: f32 = existing_vector

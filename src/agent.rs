@@ -356,6 +356,24 @@ fn format_recall(results: &[RecallResult], arm: PromptArm) -> String {
                 i + 1, r.id, r.strength, r.age_hours, r.layer, r.content
             ));
         }
+        // Retraction: a retracted memory is shown, marked, with what corrects
+        // it; the entry that corrects it says so.
+        if let Some(ref m) = r.retracted {
+            out.push_str(&format!(
+                "  [RETRACTED {} by {}: {}{}]\n",
+                m.at,
+                m.by,
+                m.why,
+                match (m.corrected_by, arm.omits_ids()) {
+                    (Some(_), true) => "; the correction is the next entry".to_string(),
+                    (Some(c), false) => format!("; corrected by id={c}"),
+                    (None, _) => String::new(),
+                }
+            ));
+        }
+        if r.corrects.is_some() {
+            out.push_str("  [this entry CORRECTS a retracted memory in this list]\n");
+        }
     }
     out
 }
@@ -2241,6 +2259,8 @@ mod tests {
             intuition: false,
             age_hours: 1.0,
             layer: 0,
+            retracted: None,
+            corrects: None,
             times_seen: 1,
         }]
     }

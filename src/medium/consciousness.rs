@@ -1174,6 +1174,12 @@ impl Medium {
         if idx >= self.wavefront_count() || intensity <= 0.0 {
             return false;
         }
+        // Retraction: recalling a muted memory does not raise it and does
+        // not pull its neighbours; and no recall pulls a muted neighbour.
+        let muted = self.muted_mask();
+        if muted.as_ref().is_some_and(|m| m[idx]) {
+            return false;
+        }
 
         // 1. Boost energy of the observed wavefront
         let energy_boost = intensity * 0.1; // Scale factor
@@ -1191,7 +1197,7 @@ impl Medium {
         let target_phase = self.store.phase[idx];
 
         for neighbor_idx in 0..self.wavefront_count() {
-            if neighbor_idx == idx {
+            if neighbor_idx == idx || muted.as_ref().is_some_and(|m| m[neighbor_idx]) {
                 continue;
             }
 
@@ -1247,7 +1253,12 @@ impl Medium {
             0.0
         };
 
+        let muted = self.muted_mask();
         for i in 0..self.wavefront_count() {
+            // Retraction: as in `Medium::apply_interference`.
+            if muted.as_ref().is_some_and(|m| m[i]) {
+                continue;
+            }
             let existing_vector = self.store.wavefronts().row(i);
 
             let dot_product: f32 = existing_vector

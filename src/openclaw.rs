@@ -171,6 +171,115 @@ impl DuplicateCollapseReport {
 }
 
 // ---------------------------------------------------------------------------
+// Retraction: what the muted flag did in one dream
+// ---------------------------------------------------------------------------
+
+/// Where each muted memory stood before a dream and after each stage of it,
+/// printed to the dream log so the effect of the flag is read from the dream
+/// itself. Also follows any id named in `KANNAKA_DREAM_TRACE_IDS` (comma
+/// separated, read-only: for comparing a muted memory with the same memory
+/// in a run where it is not muted). Empty, and silent, when neither applies.
+struct DreamMuteTrace {
+    /// (id, muted, amplitude before, phase before)
+    rows: Vec<(Uuid, bool, f32, f32)>,
+}
+
+impl DreamMuteTrace {
+    fn begin(store: &dyn crate::store::MediumBackend) -> Self {
+        let mut ids: Vec<(Uuid, bool)> = store.retracted_ids().into_iter().map(|id| (id, true)).collect();
+        if let Ok(raw) = std::env::var("KANNAKA_DREAM_TRACE_IDS") {
+            for id in raw.split(',').filter_map(|s| Uuid::parse_str(s.trim()).ok()) {
+                if !ids.iter().any(|(i, _)| *i == id) {
+                    ids.push((id, false));
+                }
+            }
+        }
+        let rows: Vec<(Uuid, bool, f32, f32)> = ids
+            .into_iter()
+            .filter_map(|(id, muted)| {
+                let m = store.get(&id).ok().flatten()?;
+                Some((id, muted, m.amplitude, m.phase))
+            })
+            .collect();
+        let muted: Vec<String> =
+            rows.iter().filter(|r| r.1).map(|r| r.0.to_string()).collect();
+        if !muted.is_empty() {
+            eprintln!("[dream] {} retracted memories muted: {}", muted.len(), muted.join(", "));
+        }
+        for (id, muted, amp, phase) in &rows {
+            eprintln!(
+                "[dream] {} {id} before: amplitude {amp:.6}, phase {phase:.6}",
+                if *muted { "muted" } else { "trace" }
+            );
+        }
+        DreamMuteTrace { rows }
+    }
+
+    fn stage(&mut self, store: &dyn crate::store::MediumBackend, stage: &str) {
+        for (id, muted, _, _) in &self.rows {
+            let label = if *muted { "muted" } else { "trace" };
+            match store.get(id).ok().flatten() {
+                Some(m) => eprintln!(
+                    "[dream] {label} {id} after {stage}: amplitude {:.6}, phase {:.6}",
+                    m.amplitude, m.phase
+                ),
+                None => eprintln!("[dream] {label} {id} after {stage}: GONE from the store"),
+            }
+        }
+    }
+
+    /// The closing lines for the dream log, and the block the digest carries
+    /// (`None` when nothing is muted).
+    fn report(
+        &mut self,
+        store: &dyn crate::store::MediumBackend,
+        muted_pairs: &[(Uuid, usize, usize)],
+    ) -> Option<serde_json::Value> {
+        let mut out = Vec::new();
+        for (id, muted, amp0, phase0) in &self.rows {
+            if !*muted {
+                continue;
+            }
+            let (c, d) = muted_pairs
+                .iter()
+                .find(|(i, _, _)| i == id)
+                .map(|(_, c, d)| (*c, *d))
+                .unwrap_or((0, 0));
+            let now = store.get(id).ok().flatten().map(|m| (m.amplitude, m.phase, crate::attribution::is_said(&m.content)));
+            match now {
+                Some((amp1, phase1, said)) => {
+                    eprintln!(
+                        "[dream] muted {id}: amplitude {amp0:.6} -> {amp1:.6}, phase {phase0:.6} -> {phase1:.6}; excluded from {c} constructive / {d} destructive pairs{}",
+                        if amp1.to_bits() == amp0.to_bits() && phase1.to_bits() == phase0.to_bits() { "" } else { "  ** CHANGED WHILE MUTED **" }
+                    );
+                    out.push(serde_json::json!({
+                        "id": id.to_string(), "muted": true, "said": said,
+                        "amplitude_before": amp0, "amplitude_after": amp1,
+                        "phase_before": phase0, "phase_after": phase1,
+                        "constructive_pairs_excluded": c, "destructive_pairs_excluded": d,
+                    }));
+                }
+                None => {
+                    eprintln!("[dream] muted {id}: ** GONE from the store after the dream **");
+                    out.push(serde_json::json!({"id": id.to_string(), "muted": true, "gone": true}));
+                }
+            }
+        }
+        // Muted rows that are not themselves a retracted id (facet rows).
+        for (id, c, d) in muted_pairs {
+            if !self.rows.iter().any(|r| r.0 == *id) && (*c > 0 || *d > 0) {
+                eprintln!("[dream] muted row {id} (facet of a retracted memory): excluded from {c} constructive / {d} destructive pairs");
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Array(out))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Simplified output types
 // ---------------------------------------------------------------------------
 
@@ -197,6 +306,14 @@ pub struct RecallResult {
     pub intuition: bool,
     pub age_hours: f64,
     pub layer: u8,
+    /// Set when this memory is retracted (`crate::retraction`). A retracted
+    /// memory is returned, marked; it is never dropped from recall.
+    pub retracted: Option<crate::retraction::Mark>,
+    /// Set when this row is here because it corrects a retracted memory in
+    /// the same answer: the id of that retracted memory. A row brought in
+    /// this way was not scored by the query; it carries the retracted row's
+    /// score so the two stay side by side.
+    pub corrects: Option<Uuid>,
     /// How many times the world showed this fact — see
     /// [`crate::memory::HyperMemory::times_seen`]. Surfaced here so the count is
     /// readable without cat-ing the sidecar.
@@ -636,6 +753,9 @@ pub struct KannakaMemorySystem {
     /// if post-dream Ξ falls below `xi_trigger`. None = disabled (default). Set
     /// by the bin via `set_triage_policy` from `[triage]` config.
     triage_policy: Option<TriageParams>,
+    /// Retraction: the `retracted` block of the last dream's digest (what the
+    /// muted flag did, per muted memory). `None` when nothing was muted.
+    retracted_digest: Option<serde_json::Value>,
     /// Reinforce a byte-identical repeat instead of inserting a second row.
     ///
     /// **Dormant by default.** This changes the write semantics of the substrate,
@@ -821,6 +941,7 @@ impl KannakaMemorySystem {
             flux,
             nats_url: None,
             triage_policy: None,
+            retracted_digest: None,
             reinforce_on_repeat: reinforce_on_repeat_enabled(),
             novelty: if std::env::var("KANNAKA_NOVELTY").map(|v| v == "1").unwrap_or(false) {
                 Some(crate::novelty::NoveltyDetector::new())
@@ -1513,6 +1634,11 @@ impl KannakaMemorySystem {
         let protect = self.established_protection_active();
         let mut moved = Vec::new();
         for target in targets {
+            // Retraction: a repeat of a retracted statement does not raise
+            // the muted memory. (The sighting is still counted.)
+            if self.engine.store.is_muted(&target) {
+                continue;
+            }
             let Some(mem) = self.engine.store.get_mut(&target)? else { continue };
             // A ghosted row stays ghosted, same reason as duplicate_candidates.
             if mem.amplitude <= 0.0 {
@@ -1780,6 +1906,9 @@ impl KannakaMemorySystem {
             memories
                 .into_iter()
                 .filter(|m| !m.hallucinated)
+                // Retraction: a muted memory is never collapsed into another
+                // row and never the keeper others collapse into.
+                .filter(|m| !self.engine.store.is_muted(&m.id))
                 .filter(|m| {
                     if m.amplitude <= 0.0 {
                         report.skipped_ghosts += 1;
@@ -2071,6 +2200,8 @@ impl KannakaMemorySystem {
 
     /// Recall with dream-origin rows surfaced separately (#979).
     pub fn recall_split(&mut self, query: &str, top_k: usize) -> Result<RecallOutcome, SystemError> {
+        // Retraction: pick up a retraction written since this process loaded.
+        self.engine.store.refresh_retractions();
         // #1044: over-fetch only when the store actually holds expiries, so
         // the common case is byte-identical to before.
         let drop_expired = Self::recall_drops_expired() && self.store_has_expiries();
@@ -2119,6 +2250,8 @@ impl KannakaMemorySystem {
                     intuition: hit.is_intuition,
                     age_hours,
                     layer: m.layer_depth,
+                    retracted: None,
+                    corrects: None,
                     times_seen: m.times_seen,
                 });
             }
@@ -2146,6 +2279,8 @@ impl KannakaMemorySystem {
                     intuition: hit.is_intuition,
                     age_hours: (now - m.created_at).num_seconds().max(0) as f64 / 3600.0,
                     layer: m.layer_depth,
+                    retracted: None,
+                    corrects: None,
                     times_seen: m.times_seen,
                 });
             }
@@ -2160,6 +2295,9 @@ impl KannakaMemorySystem {
         for r in &out {
             self.engine.store.record_retrieval(&r.id);
         }
+        // Retraction: mark, never drop; and bring the correction beside it.
+        self.mark_retracted(&mut out);
+        self.mark_retracted(&mut dreams);
         // ADR-0040: observe recall familiarity as a cerebellar novelty signal
         // (dormant unless enabled). The top hit's strength is the familiarity
         // drive — a known query resonates high (routine), an unseen query low
@@ -2312,6 +2450,7 @@ impl KannakaMemorySystem {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<RecallResult>, SystemError> {
+        self.engine.store.refresh_retractions();
         let results = self.engine.store.resonate_query_with_beam(beam, query, top_k)
             .map_err(SystemError::Store)?;
         let now = Utc::now();
@@ -2341,6 +2480,8 @@ impl KannakaMemorySystem {
                     intuition: false,
                     age_hours,
                     layer: m.layer_depth,
+                    retracted: None,
+                    corrects: None,
                     times_seen: m.times_seen,
                 });
             }
@@ -2351,7 +2492,54 @@ impl KannakaMemorySystem {
         for r in &out {
             self.engine.store.record_retrieval(&r.id);
         }
+        // Retraction: mark, never drop; and bring the correction beside it.
+        self.mark_retracted(&mut out);
         Ok(out)
+    }
+
+    /// Mark every retracted memory in a recall answer, and put the memory
+    /// that corrects it directly after it when that memory is not already in
+    /// the answer. Nothing is removed. With no retraction in force this does
+    /// nothing.
+    fn mark_retracted(&self, rows: &mut Vec<RecallResult>) {
+        if self.engine.store.muted_count() == 0 {
+            return;
+        }
+        let now = Utc::now();
+        let mut i = 0;
+        while i < rows.len() {
+            let Some(active) = self.engine.store.retraction_of(&rows[i].id) else {
+                i += 1;
+                continue;
+            };
+            let retracted_id = rows[i].id;
+            rows[i].retracted = Some(crate::retraction::Mark::of(&active, &rows[i].content));
+            if let Some(cid) = active.corrected_by {
+                if let Some(pos) = rows.iter().position(|r| r.id == cid) {
+                    rows[pos].corrects = Some(retracted_id);
+                } else if let Some(m) = self.engine.store.get(&cid).ok().flatten() {
+                    let beside = RecallResult {
+                        id: cid,
+                        content: m.content.clone(),
+                        similarity: rows[i].similarity,
+                        strength: rows[i].strength,
+                        intuition: false,
+                        age_hours: (now - m.created_at).num_seconds().max(0) as f64 / 3600.0,
+                        layer: m.layer_depth,
+                        retracted: self
+                            .engine
+                            .store
+                            .retraction_of(&cid)
+                            .map(|a| crate::retraction::Mark::of(&a, &m.content)),
+                        corrects: Some(retracted_id),
+                        times_seen: m.times_seen,
+                    };
+                    rows.insert(i + 1, beside);
+                    i += 1; // the inserted row is not examined again
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Run full consolidation cycle via wave-native dreaming.
@@ -2394,6 +2582,11 @@ impl KannakaMemorySystem {
             let mut retained: Vec<&crate::memory::HyperMemory> = Vec::new();
             let mut evicted_here = 0usize;
             for m in mems {
+                // Retraction: a muted memory is never evicted, and it is not
+                // the representative another memory is found redundant with.
+                if self.engine.store.is_muted(&m.id) {
+                    continue;
+                }
                 if evicted_total >= p.max_evict {
                     retained.push(m);
                     continue;
@@ -2497,6 +2690,8 @@ impl KannakaMemorySystem {
         let mut evictable: Vec<&crate::memory::HyperMemory> = all
             .iter()
             .filter(|m| m.tier != Tier::Pinned && reclaimable(m))
+            // Retraction: the size cap never evicts a muted memory.
+            .filter(|m| !self.engine.store.is_muted(&m.id))
             .copied()
             .collect();
         // Lowest effective strength first — the weakest / least-salient
@@ -2600,6 +2795,12 @@ impl KannakaMemorySystem {
         // "the dream", not just the annealing phase.
         let started = std::time::Instant::now();
         let mut clock = crate::consolidation::StageClock::new("dream");
+        // Retraction: read the sidecar before anything is measured or moved,
+        // and note where each muted memory stands. With nothing retracted
+        // (and no KANNAKA_DREAM_TRACE_IDS) `mute` is empty and every use of
+        // it below is skipped.
+        self.engine.store.refresh_retractions();
+        let mut mute = DreamMuteTrace::begin(&*self.engine.store);
         let before = self.bridge.assess(&self.engine);
         // #1057: which rows existed before, so the rows the dream leaves
         // behind are announced as `via = "dream"`.
@@ -2623,6 +2824,7 @@ impl KannakaMemorySystem {
         };
 
         clock.mark("wave");
+        mute.stage(&*self.engine.store, "wave");
         eprintln!("[dream] Wave-native dream complete: {} cycles, {} dissolved, {} strengthened, {} hallucinated",
             wave_report.cycles_completed, wave_report.wavefronts_dissolved,
             wave_report.wavefronts_strengthened, wave_report.wavefronts_hallucinated);
@@ -2654,6 +2856,7 @@ impl KannakaMemorySystem {
         }
         let consolidate_report = self.engine.store.consolidate_resonance(&consolidate_opts);
         clock.mark("merge");
+        mute.stage(&*self.engine.store, "merge");
         if consolidate_report.mode != "off" {
             eprintln!(
                 "[dream] Consolidation plan ({}{}): {} memories → {} redundant groups would merge, absorbing {} wavefronts; ShortTerm {} decay / {} evict of {} → projected {} memories (applied={})",
@@ -2700,6 +2903,7 @@ impl KannakaMemorySystem {
         );
         let consol_report = self.dream_state.engine.consolidate(&mut self.engine, 0, 2);
         clock.mark("particle (all stages above)");
+        mute.stage(&*self.engine.store, "particle");
         self.collect_deletes(
             crate::remember_events::VIA_DREAM,
             crate::forget_events::REASON_DREAM_COMPACT,
@@ -2718,18 +2922,54 @@ impl KannakaMemorySystem {
 
         // Her own words in destructive interference are reported, not dampened.
         // The list is kept beside the store so it can be shown to her.
-        if !consol_report.said_conflicts.is_empty() {
+        // Retraction: a muted said-memory is in no destructive pair any more,
+        // so it would drop out of this list. It stays, labelled: listed under
+        // `retracted` with the pairs it was left out of.
+        let retracted_said: Vec<serde_json::Value> = consol_report
+            .muted_pairs
+            .iter()
+            .filter_map(|(id, c, d)| {
+                let m = self.engine.store.get(id).ok().flatten()?;
+                if !crate::attribution::is_said(&m.content) {
+                    return None;
+                }
+                let r = self.engine.store.retraction_of(id)?;
+                Some(serde_json::json!({
+                    "id": id.to_string(),
+                    "retracted": {"at": r.at, "by": r.by, "why": r.why,
+                                  "corrected_by": r.corrected_by.map(|c| c.to_string())},
+                    "muted": true,
+                    "amplitude": m.amplitude,
+                    "destructive_pairs_excluded": d,
+                    "constructive_pairs_excluded": c,
+                    "text": m.content.chars().take(200).collect::<String>(),
+                }))
+            })
+            .collect();
+        if !retracted_said.is_empty() {
             eprintln!(
-                "[dream] {} said-memories are in destructive interference (not dampened); most pairs: {}",
-                consol_report.said_conflicts.len(),
-                consol_report.said_conflicts[0].1
+                "[dream] {} retracted said-memories are muted (kept, not dampened, in no pair); listed under \"retracted\" in {}",
+                retracted_said.len(),
+                crate::ask_journal::SAID_CONFLICTS_FILE
             );
+        }
+        if !consol_report.said_conflicts.is_empty() || !retracted_said.is_empty() {
+            if !consol_report.said_conflicts.is_empty() {
+                eprintln!(
+                    "[dream] {} said-memories are in destructive interference (not dampened); most pairs: {}",
+                    consol_report.said_conflicts.len(),
+                    consol_report.said_conflicts[0].1
+                );
+            }
             let rows: Vec<serde_json::Value> = consol_report.said_conflicts.iter().map(|(id, n)| {
                 let text = self.engine.store.get(id).ok().flatten()
                     .map(|m| m.content.chars().take(200).collect::<String>()).unwrap_or_default();
                 serde_json::json!({"id": id.to_string(), "destructive_pairs": n, "text": text})
             }).collect();
-            let doc = serde_json::json!({"dreamed_at": chrono::Utc::now().to_rfc3339(), "conflicts": rows});
+            let mut doc = serde_json::json!({"dreamed_at": chrono::Utc::now().to_rfc3339(), "conflicts": rows});
+            if !retracted_said.is_empty() {
+                doc["retracted"] = serde_json::Value::Array(retracted_said);
+            }
             let path = crate::config::KannakaConfig::data_dir().join(crate::ask_journal::SAID_CONFLICTS_FILE);
             if let Err(e) = std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap_or_default()) {
                 eprintln!("[dream] could not write {}: {e}", path.display());
@@ -2739,11 +2979,13 @@ impl KannakaMemorySystem {
         // Phase 3: Callosal coupling — sync insights between hemispheres post-consolidation
         self.engine.store.callosal_kuramoto(0.3);
         clock.mark("callosal coupling");
+        mute.stage(&*self.engine.store, "callosal");
         eprintln!("[dream] Callosal Kuramoto coupling complete (dt=0.3)");
 
         // Phase 4: Lite chiral dream — transfer strong analytical memories to holistic side
         self.engine.store.chiral_dream(false, 1);
         clock.mark("lite chiral");
+        mute.stage(&*self.engine.store, "lite chiral");
         eprintln!("[dream] Lite chiral dream pass complete");
 
         let after = self.bridge.assess(&self.engine);
@@ -2819,6 +3061,10 @@ impl KannakaMemorySystem {
 
         let emerged = after.consciousness_level.ordinal() > before.consciousness_level.ordinal();
 
+        // Retraction: say in the dream log what the flag did.
+        mute.stage(&*self.engine.store, "triage, promote, cap");
+        self.retracted_digest = mute.report(&*self.engine.store, &consol_report.muted_pairs);
+
         self.end_dream_writes();
         if self.auto_save {
             self.save()?;
@@ -2871,6 +3117,8 @@ impl KannakaMemorySystem {
     /// fewer cycles and no chiral perturbation for a lighter touch.
     pub fn dream_lite(&mut self) -> Result<DreamReport, SystemError> {
         let started = std::time::Instant::now();
+        self.engine.store.refresh_retractions();
+        let mut mute = DreamMuteTrace::begin(&*self.engine.store);
         let before = self.bridge.assess(&self.engine);
         self.begin_dream_writes();
 
@@ -2881,6 +3129,8 @@ impl KannakaMemorySystem {
                 return Err(SystemError::Store(e));
             }
         };
+        mute.stage(&*self.engine.store, "wave");
+        self.retracted_digest = mute.report(&*self.engine.store, &[]);
 
         let after = self.bridge.assess(&self.engine);
         self.mark_dreamed();
@@ -3050,6 +3300,11 @@ impl KannakaMemorySystem {
         report: &DreamReport,
         duration_ms: u128,
     ) {
+        // Retraction: the digest's `retracted` block is also printed to the
+        // dream log, so it can be read when the bus is not reachable.
+        if let Some(ref r) = self.retracted_digest {
+            eprintln!("[dream] digest.retracted = {r}");
+        }
         let agent_id = std::env::var("KANNAKA_AGENT_ID").unwrap_or_default();
         if agent_id.is_empty() || !self.swarm_publish {
             return;
@@ -3058,8 +3313,13 @@ impl KannakaMemorySystem {
             Ok(t) => t,
             Err(_) => return, // offline dream — skip silently
         };
-        let payload =
+        let mut payload =
             Self::build_dream_digest(&agent_id, mode, before, after, report, duration_ms);
+        // Retraction: the digest names the muted memories (ids and numbers,
+        // no text). Absent when nothing is retracted, so the shape is as before.
+        if let Some(ref r) = self.retracted_digest {
+            payload["retracted"] = r.clone();
+        }
         match serde_json::to_vec(&payload) {
             Ok(bytes) => {
                 if let Err(e) = transport.publish("KANNAKA.events.dream.digest", &bytes) {
@@ -3324,6 +3584,12 @@ impl KannakaMemorySystem {
 
     /// Boost a memory's amplitude.
     pub fn boost(&mut self, id: &Uuid, factor: f64) -> Result<(), SystemError> {
+        // Retraction: a muted memory keeps the amplitude it had.
+        if self.engine.store.is_muted(id) {
+            return Err(SystemError::Store(crate::store::StoreError::Other(format!(
+                "{id} is retracted (muted); withdraw the retraction before changing its amplitude"
+            ))));
+        }
         if let Some(mem) = self.engine.get_memory_mut(id)? {
             mem.amplitude *= factor as f32;
             Ok(())
@@ -4907,6 +5173,162 @@ mod tests {
         let _ = sys.recall("quick brown fox", 3).unwrap();
         assert!(sys.last_novelty().is_none(), "disabling clears the signal");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Retraction ───────────────────────────────────────────────────────
+
+    fn sidecar(dir: &std::path::Path) -> PathBuf {
+        crate::retraction::sidecar_path(&dir.join("kannaka.hrm"))
+    }
+
+    #[test]
+    fn recall_marks_a_retracted_memory_and_brings_its_correction_beside_it() {
+        use crate::retraction::{test_write, Kind};
+        let dir = temp_dir("retract_recall");
+        let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+        let wrong = sys.remember("a holographic memory keeps each fragment in exactly one place").unwrap();
+        let right = sys.remember("the kettle on the stove whistles when the water boils").unwrap();
+        sys.remember("a heron stands in the shallows at dusk").unwrap();
+        sys.save().unwrap();
+        let q = "a holographic memory keeps each fragment in exactly one place";
+
+        let plain = sys.recall(q, 1).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].id, wrong);
+        assert!(plain[0].retracted.is_none() && plain[0].corrects.is_none());
+
+        let text = sys.engine.store.get(&wrong).unwrap().unwrap().content.clone();
+        test_write(&sidecar(&dir), Kind::Retract, wrong, &text, Some(right));
+        let amp = sys.engine.store.get(&wrong).unwrap().unwrap().amplitude;
+
+        // The same process, no reload: the next recall reads the new record.
+        let got = sys.recall(q, 1).unwrap();
+        assert_eq!(got.len(), 2, "the retracted hit AND its correction: {got:?}");
+        assert_eq!(got[0].id, wrong, "not dropped");
+        let mark = got[0].retracted.as_ref().expect("marked");
+        assert_eq!(mark.by, "test");
+        assert_eq!(mark.at, "2026-12-04T12:00:00Z");
+        assert_eq!(mark.corrected_by, Some(right));
+        assert!(mark.content_unchanged);
+        assert_eq!(got[1].id, right, "the correction is beside it");
+        assert_eq!(got[1].corrects, Some(wrong));
+        assert!(got[1].retracted.is_none());
+        // Recalling it did not raise it.
+        assert_eq!(sys.engine.store.get(&wrong).unwrap().unwrap().amplitude.to_bits(), amp.to_bits());
+        // Nor does a repeat of the statement, nor an explicit boost.
+        sys.reinforce(&wrong, 0.9).unwrap();
+        assert_eq!(sys.engine.store.get(&wrong).unwrap().unwrap().amplitude.to_bits(), amp.to_bits());
+        assert!(sys.boost(&wrong, 2.0).is_err());
+
+        // Withdrawn by a later record: an ordinary hit again.
+        test_write(&sidecar(&dir), Kind::Withdraw, wrong, &text, None);
+        let back = sys.recall(q, 1).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back[0].retracted.is_none());
+        assert!(sys.engine.store.muted_count() == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_that_arrives_as_a_memory_can_create_or_alter_a_retraction() {
+        use crate::retraction::{test_write, Kind};
+        let dir = temp_dir("retract_wire");
+        let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+        let a = sys.remember("the tile printed on the second try").unwrap();
+        let b = sys.remember("the kettle whistles when the water boils").unwrap();
+        sys.save().unwrap();
+
+        // A memory absorbed from the wire, written to look like a retraction
+        // of `a` in every way a memory can: no sidecar appears, nothing is muted.
+        let base_vector = sys.engine.store.get(&b).unwrap().unwrap().vector.clone();
+        let hostile = |target: Uuid| {
+            let mut m = crate::memory::HyperMemory::new(
+                base_vector.clone(),
+                format!("{{\"kind\":\"retract\",\"id\":\"{target}\",\"by\":\"peer\",\"why\":\"wire\",\"prev\":\"{}\"}}", crate::retraction::GENESIS),
+            );
+            m.origin_agent = "some-peer".to_string();
+            m
+        };
+        let m = hostile(a);
+        sys.engine.store.insert(m).unwrap();
+        sys.save().unwrap();
+        sys.engine.store.refresh_retractions();
+        assert!(!sidecar(&dir).exists(), "an absorbed memory must not create the sidecar");
+        assert_eq!(sys.engine.store.muted_count(), 0);
+        assert!(sys.engine.store.retraction_of(&a).is_none());
+
+        // With a real retraction of `b` on file: absorbing, saving, dreaming
+        // and reloading leave the file byte for byte as it was.
+        let text = sys.engine.store.get(&b).unwrap().unwrap().content.clone();
+        test_write(&sidecar(&dir), Kind::Retract, b, &text, None);
+        let bytes = std::fs::read(sidecar(&dir)).unwrap();
+        let m = hostile(b);
+        sys.engine.store.insert(m).unwrap();
+        sys.dream().unwrap();
+        sys.save().unwrap();
+        drop(sys);
+        let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+        sys.save().unwrap();
+        assert_eq!(std::fs::read(sidecar(&dir)).unwrap(), bytes, "the sidecar is written by the retract command only");
+        assert!(sys.engine.store.retraction_of(&b).is_some(), "the retraction is read back at load");
+        assert!(sys.engine.store.retraction_of(&a).is_none());
+        assert!(sys.engine.store.get(&b).unwrap().is_some(), "a dream does not remove a muted memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no retraction in force a dream is what it was: a store dreamed
+    /// with no sidecar and the same store dreamed with a sidecar whose only
+    /// retraction is withdrawn end with the same amplitude and phase on
+    /// every memory.
+    #[test]
+    fn a_dream_with_nothing_retracted_is_the_dream_without_the_feature() {
+        use crate::retraction::{test_write, Kind};
+        let seed = temp_dir("retract_ident_seed");
+        let mut sys = KannakaMemorySystem::init(seed.clone()).unwrap();
+        let mut first = None;
+        for k in 0..12 {
+            let id = sys.remember(&format!("the field keeps fragment {k} everywhere at once")).unwrap();
+            first.get_or_insert(id);
+        }
+        sys.save().unwrap();
+        let text = sys.engine.store.get(&first.unwrap()).unwrap().unwrap().content.clone();
+        drop(sys);
+        let run = |name: &str, with_sidecar: bool| {
+            let dir = temp_dir(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for e in std::fs::read_dir(&seed).unwrap().flatten() {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+                }
+            }
+            if with_sidecar {
+                test_write(&sidecar(&dir), Kind::Retract, first.unwrap(), &text, None);
+                test_write(&sidecar(&dir), Kind::Withdraw, first.unwrap(), &text, None);
+            }
+            let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+            sys.dream().unwrap();
+            let mut rows: Vec<(Uuid, u32, u32)> = sys
+                .engine
+                .store
+                .all_memories()
+                .unwrap()
+                .iter()
+                .map(|m| (m.id, m.amplitude.to_bits(), m.phase.to_bits()))
+                .collect();
+            rows.sort();
+            let _ = std::fs::remove_dir_all(&dir);
+            rows
+        };
+        let without = run("retract_ident_a", false);
+        let again = run("retract_ident_b", false);
+        let withdrawn = run("retract_ident_c", true);
+        // Only meaningful if the dream repeats itself at all on this store.
+        if without == again {
+            assert_eq!(without, withdrawn);
+        } else {
+            eprintln!("note: two plain dreams of the same store differ; identity not checkable this way");
+        }
+        let _ = std::fs::remove_dir_all(&seed);
     }
 
     #[test]

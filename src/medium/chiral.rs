@@ -1026,7 +1026,10 @@ impl ChiralMedium {
             let n = self.right.count();
             let mut best = f32::NEG_INFINITY;
             let mut attractor = 0.0f32;
+            // Retraction: a muted row is neither the attractor nor in the
+            // snapshot gravity acts on.
             let snap: Vec<(Uuid, f32)> = (0..n)
+                .filter(|&i| !self.right.muted.contains(&self.right.metadata[i].id))
                 .map(|i| {
                     if self.right.energy[i] > best {
                         best = self.right.energy[i];
@@ -1065,6 +1068,9 @@ impl ChiralMedium {
         let two_pi = 2.0 * std::f32::consts::PI;
         let mut touched = 0usize;
         for (id, phase0) in pre_phases {
+            if self.right.muted.contains(id) {
+                continue; // retraction: gravity does not move a muted row
+            }
             let Some(&idx) = self.right.id_to_index.get(id) else {
                 continue;
             };
@@ -1159,7 +1165,11 @@ impl ChiralMedium {
             let budget = self.callosum.effective_rate(Direction::AnalyticalToHolistic) * 0.5;
 
             // Find strongest left wavefronts
+            // Retraction: a muted memory's left twin is not a transfer
+            // candidate, so it spends none of the callosal budget and its
+            // right row is not raised by the transfer.
             let mut candidates: Vec<(Uuid, f32)> = (0..self.left.count())
+                .filter(|&i| !self.left.muted.contains(&self.left.metadata[i].id))
                 .map(|i| (self.left.metadata[i].id, self.left.energy[i]))
                 .collect();
             candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1222,8 +1232,12 @@ impl ChiralMedium {
             // CS-7: Analytical sharpening — prune weak left-hemisphere wavefronts
             // Higher threshold than holistic: analytical mode is aggressive about precision
             let analytical_prune_threshold = 0.05;
+            // Retraction: a muted row is never pruned.
             let to_prune_left: Vec<Uuid> = (0..self.left.count())
-                .filter(|&i| self.left.energy[i] < analytical_prune_threshold)
+                .filter(|&i| {
+                    self.left.energy[i] < analytical_prune_threshold
+                        && !self.left.muted.contains(&self.left.metadata[i].id)
+                })
                 .map(|i| self.left.metadata[i].id)
                 .collect();
 
@@ -1237,10 +1251,17 @@ impl ChiralMedium {
             }
 
             // After lite dreaming, let the callosum adjust for balance
-            self.callosum.adjust_for_balance(
-                self.left.total_energy(),
-                self.right.total_energy(),
-            );
+            // Retraction: the balance is taken over live rows only.
+            let live_total = |h: &Hemisphere| -> f32 {
+                if h.muted.is_empty() {
+                    return h.total_energy();
+                }
+                (0..h.count())
+                    .filter(|&i| !h.muted.contains(&h.metadata[i].id))
+                    .map(|i| h.energy[i])
+                    .sum()
+            };
+            self.callosum.adjust_for_balance(live_total(&self.left), live_total(&self.right));
 
             super::DreamReport {
                 cycles_completed: 1,
@@ -1259,6 +1280,11 @@ impl ChiralMedium {
     /// Phase-locks form and break between paired wavefronts across hemispheres.
     pub fn callosal_kuramoto_step(&mut self, dt: f32) {
         for (&left_id, &right_id) in &self.left_to_right {
+            // Retraction: a muted memory's two hemispheric rows are not
+            // coupled; both keep the phase they had.
+            if self.right.muted.contains(&right_id) || self.left.muted.contains(&left_id) {
+                continue;
+            }
             let left_idx = match self.left.id_to_index.get(&left_id) {
                 Some(&i) => i,
                 None => continue,
@@ -1341,6 +1367,40 @@ impl ChiralMedium {
         let eta = crate::xi_operator::ETA; // 1/φ ≈ 0.618
         let delta = std::f32::consts::FRAC_PI_2 * eta;
         const K: f32 = 1.5;
+        if !self.right.muted.is_empty() {
+            // Retraction: the ring is the live rows only. A muted row is not a
+            // neighbour of anything and is not stepped; the rows either side
+            // of it become each other's neighbours.
+            let li: Vec<usize> =
+                (0..nl).filter(|&i| !self.left.muted.contains(&self.left.metadata[i].id)).collect();
+            let ri: Vec<usize> =
+                (0..nr).filter(|&i| !self.right.muted.contains(&self.right.metadata[i].id)).collect();
+            let m = li.len() + ri.len();
+            if m < 4 {
+                return;
+            }
+            for _ in 0..cycles.max(1) {
+                let mut phases: Vec<f32> = Vec::with_capacity(m);
+                phases.extend(li.iter().map(|&i| self.left.phase[i]));
+                phases.extend(ri.iter().map(|&i| self.right.phase[i]));
+                let updates: Vec<f32> = (0..m)
+                    .map(|i| {
+                        let back = phases[(i + m - 1) % m];
+                        let fwd = phases[(i + 1) % m];
+                        let s = (1.0 + eta) * (back - phases[i] + delta).sin()
+                            + (1.0 - eta) * (fwd - phases[i] + delta).sin();
+                        dt * (K / 2.0) * s
+                    })
+                    .collect();
+                for (k, &i) in li.iter().enumerate() {
+                    self.left.phase[i] += updates[k];
+                }
+                for (k, &j) in ri.iter().enumerate() {
+                    self.right.phase[j] += updates[li.len() + k];
+                }
+            }
+            return;
+        }
         for _ in 0..cycles.max(1) {
             // Combined ring over the active prefixes: left[0..nl] then right[0..nr].
             let mut phases: Vec<f32> = Vec::with_capacity(n);
@@ -1377,7 +1437,15 @@ impl ChiralMedium {
     /// live tick at large n without caching). Run GENTLY (few cycles): a static
     /// field over-driven drifts; the field is meant to be continuously re-fed.
     pub(crate) fn apply_belief_coupling(&mut self, cycles: usize, dt: f32) {
-        let n = self.right.count();
+        // Retraction: `rows` maps the coupled field to hemisphere rows. With
+        // nothing muted it is every row in order; otherwise the muted rows are
+        // left out, so they are in no neighbourhood, feed no centring mean and
+        // are not stepped.
+        let rows: Vec<usize> = (0..self.right.count())
+            .filter(|&i| !self.right.muted.contains(&self.right.metadata[i].id))
+            .collect();
+        let all_live = rows.len() == self.right.count();
+        let n = rows.len();
         if n < 4 {
             return;
         }
@@ -1400,13 +1468,17 @@ impl ChiralMedium {
         // neighbours are driven by magnitude, not content. Centering makes the
         // neighbourhoods (and the local_order gate) content-meaningful —
         // consistent with coherence_matrix / rephase_from_content.
-        let mut wf = self.right.wavefronts.slice(ndarray::s![..n, ..]).to_owned();
+        let mut wf = if all_live {
+            self.right.wavefronts.slice(ndarray::s![..n, ..]).to_owned()
+        } else {
+            self.right.wavefronts.select(ndarray::Axis(0), &rows)
+        };
         if let Some(mean) = wf.mean_axis(ndarray::Axis(0)) {
             for mut row in wf.rows_mut() {
                 row -= &mean;
             }
         }
-        let phases0: Vec<f32> = self.right.phase.slice(ndarray::s![..n]).iter().copied().collect();
+        let phases0: Vec<f32> = rows.iter().map(|&r| self.right.phase[r]).collect();
         let pts = Medium::pca_field_2d(&wf, &phases0); // (x, y, phase); phase unused here
         let k = 6usize.min(n - 1);
         let neighbors: Vec<Vec<usize>> = (0..n)
@@ -1437,7 +1509,7 @@ impl ChiralMedium {
         let delta = std::f32::consts::FRAC_PI_2 * eta;
         const K: f32 = 1.5;
         for _ in 0..cycles.max(1) {
-            let phases: Vec<f32> = self.right.phase.slice(ndarray::s![..n]).iter().copied().collect();
+            let phases: Vec<f32> = rows.iter().map(|&r| self.right.phase[r]).collect();
             let updates: Vec<f32> = (0..n)
                 .map(|i| {
                     let nbrs = &neighbors[i];
@@ -1461,7 +1533,7 @@ impl ChiralMedium {
                 })
                 .collect();
             for i in 0..n {
-                self.right.phase[i] += updates[i];
+                self.right.phase[rows[i]] += updates[i];
             }
         }
     }
@@ -1485,15 +1557,27 @@ impl ChiralMedium {
             }
             let dim = hemi.wavefronts.ncols();
             let mut mean = vec![0.0f32; dim];
+            // Retraction: a muted row's phase is not rewritten, and it is
+            // left out of the mean the others are centred on.
+            let muted = hemi.muted_mask();
+            let is_muted = |i: usize| muted.as_ref().is_some_and(|m| m[i]);
+            let mut live = 0usize;
             for i in 0..n {
+                if is_muted(i) {
+                    continue;
+                }
+                live += 1;
                 for (m, &v) in mean.iter_mut().zip(hemi.wavefronts.row(i).iter()) {
                     *m += v;
                 }
             }
             for m in mean.iter_mut() {
-                *m /= n as f32;
+                *m /= live.max(1) as f32;
             }
             for i in 0..n {
+                if is_muted(i) {
+                    continue;
+                }
                 let v: Vec<f32> = hemi
                     .wavefronts
                     .row(i)
@@ -1694,6 +1778,10 @@ impl ChiralMedium {
         let mut moved = vec![false; n];
         for _ in 0..cycles.max(1) {
             for i in 0..n {
+                // Retraction: a peer's field does not move a muted row.
+                if self.right.muted.contains(&self.right.metadata[i].id) {
+                    continue;
+                }
                 let Some(target) = targets[i] else { continue };
                 if disp[i].abs() >= max_disp {
                     continue; // displacement budget spent for this wavefront

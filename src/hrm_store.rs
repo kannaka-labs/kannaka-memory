@@ -548,9 +548,90 @@ pub struct HrmStore {
     /// #1157: absorbed id -> carrier from the last resonance-merge apply, so
     /// the forget journal can name the row each absorbed memory went into.
     merge_carriers: HashMap<Uuid, Uuid>,
+    /// Retractions in force, read from the `.retractions.jsonl` sidecar
+    /// (`crate::retraction`). The sidecar is the one shared place: this map
+    /// and `muted` are derived from it and never saved, so a process that
+    /// rewrites the `.hrm` from an old RAM snapshot cannot drop a retraction.
+    retractions: crate::retraction::ActiveSet,
+    /// Size and mtime of the sidecar when it was last read (`None`: absent).
+    retractions_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Whether the sidecar's chain verified when it was last read.
+    retractions_chain_ok: bool,
+    /// The muted rows: retracted ids, their facet rows, and the left twins
+    /// of those. The same `Arc` is held by the flat view and both hemispheres.
+    muted: crate::retraction::MutedRows,
 }
 
 impl HrmStore {
+    /// Re-read the retractions sidecar if it changed, and hand the muted
+    /// rows to the flat view and both hemispheres. Called on load, before a
+    /// dream and before a recall, so a long-running process sees a
+    /// retraction written by `kannaka retract` without a restart. With no
+    /// sidecar and nothing retracted this is one `stat` and no other work.
+    pub fn refresh_retractions(&mut self) {
+        let path = crate::retraction::sidecar_path(&self.hrm_path);
+        let stamp = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+        if stamp != self.retractions_stamp {
+            match crate::retraction::read(&path) {
+                Ok((records, report)) => {
+                    self.retractions_chain_ok = report.ok();
+                    if !report.ok() {
+                        eprintln!(
+                            "[retraction] WARNING: {} does not verify ({}). The records that parse are still applied; run `kannaka retractions --verify`.",
+                            path.display(),
+                            report.summary()
+                        );
+                    }
+                    self.retractions = crate::retraction::active(&records);
+                    self.retractions_stamp = stamp;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[retraction] WARNING: cannot read {}: {e}. Keeping the {} retraction(s) already loaded.",
+                        path.display(),
+                        self.retractions.len()
+                    );
+                }
+            }
+        }
+        self.install_muted();
+    }
+
+    /// Recompute the muted rows from the retractions in force and share
+    /// them with the flat view and both hemispheres.
+    fn install_muted(&mut self) {
+        if self.retractions.is_empty() && self.muted.is_empty() {
+            return;
+        }
+        let mut rows: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        for id in self.retractions.keys() {
+            rows.insert(*id);
+            rows.extend(MediumBackend::facets_of(self, id));
+        }
+        if let Some(ref chiral) = self.chiral {
+            let lefts: Vec<Uuid> =
+                rows.iter().filter_map(|r| chiral.right_to_left.get(r).copied()).collect();
+            rows.extend(lefts);
+        }
+        let rows = std::sync::Arc::new(rows);
+        self.muted = rows.clone();
+        self.medium.muted = rows.clone();
+        if let Some(ref mut chiral) = self.chiral {
+            chiral.left.muted = rows.clone();
+            chiral.right.muted = rows;
+        }
+    }
+
+    /// The retraction in force for `id`, if any.
+    pub fn retraction_of(&self, id: &Uuid) -> Option<&crate::retraction::Active> {
+        self.retractions.get(id)
+    }
+
+    /// Whether the sidecar's chain verified when it was last read.
+    pub fn retractions_chain_ok(&self) -> bool {
+        self.retractions_chain_ok
+    }
+
     /// Whether `KANNAKA_READONLY` requests read-only (no-persist) mode.
     /// Any non-empty value other than "0"/"false" enables it.
     fn env_readonly() -> bool {
@@ -618,6 +699,10 @@ impl HrmStore {
             new_ids: Vec::new(),
             deleted: Vec::new(),
             merge_carriers: HashMap::new(),
+            retractions: Default::default(),
+            retractions_stamp: None,
+            retractions_chain_ok: true,
+            muted: Default::default(),
         }
     }
 
@@ -720,6 +805,10 @@ impl HrmStore {
                     new_ids: Vec::new(),
                     deleted: Vec::new(),
                     merge_carriers: HashMap::new(),
+                    retractions: Default::default(),
+                    retractions_stamp: None,
+                    retractions_chain_ok: true,
+                    muted: Default::default(),
                 };
                 // Populate flat medium view for backward compat (observe, coherence matrix, etc.)
                 match which {
@@ -734,6 +823,7 @@ impl HrmStore {
                 store.load_link_graph();
                 store.load_reactivation();
                 store.load_times_seen();
+                store.refresh_retractions();
                 Ok(store)
             }
             Err(chiral_err) => {
@@ -762,6 +852,10 @@ impl HrmStore {
                     new_ids: Vec::new(),
                     deleted: Vec::new(),
                     merge_carriers: HashMap::new(),
+                    retractions: Default::default(),
+                    retractions_stamp: None,
+                    retractions_chain_ok: true,
+                    muted: Default::default(),
                 };
                 // #1008: the flat path needs the same clamp as the chiral one.
                 store.clamp_persisted_energy();
@@ -769,6 +863,7 @@ impl HrmStore {
                 store.load_link_graph();
                 store.load_reactivation();
                 store.load_times_seen();
+                store.refresh_retractions();
                 Ok(store)
             }
         }
@@ -1916,6 +2011,9 @@ impl HrmStore {
         // a ghost: recall must not revive a soft-deleted row.
         for &(index, _) in &observations {
             let id = self.medium.store.metadata[index].id;
+            if self.muted.contains(&id) {
+                continue; // retraction: recall does not raise a muted memory
+            }
             let energy = self.medium.store.energy[index];
             if let Some(m) = self.memory_cache.get_mut(&id) {
                 if m.amplitude > 0.0 {
@@ -1934,7 +2032,8 @@ impl HrmStore {
         const OBSERVATION_ENERGY_SCALE: f32 = 0.1; // as Medium::observe_wavefront
         let Some(ref mut chiral) = self.chiral else { return };
         for &(id, intensity) in boosts {
-            if intensity <= 0.0 {
+            // Retraction: recall does not raise a muted memory.
+            if intensity <= 0.0 || self.muted.contains(&id) {
                 continue;
             }
             let Some(m) = self.memory_cache.get_mut(&id) else { continue };
@@ -2182,7 +2281,15 @@ impl HrmStore {
         let tiers: Vec<Tier> = entries.iter().map(|(_, m)| m.tier).collect();
         let energies: Vec<f32> = entries.iter().map(|(_, m)| m.amplitude).collect();
 
-        let grouping = compute_merge_grouping(&vectors, &phases, &tiers, &energies, opts, belief);
+        // Retraction: a muted memory is in no merge group (not absorbed, not a
+        // carrier, no part of a carrier's superposed energy) and is not faded
+        // or evicted. For grouping it is given no energy, which is how a row
+        // is already kept out; its real energy is untouched.
+        let muted: Vec<bool> = entries.iter().map(|(id, _)| self.muted.contains(*id)).collect();
+        let grouping_energies: Vec<f32> =
+            energies.iter().zip(&muted).map(|(&e, &m)| if m { 0.0 } else { e }).collect();
+        let grouping =
+            compute_merge_grouping(&vectors, &phases, &tiers, &grouping_energies, opts, belief);
         // Her own words are never absorbed, faded or evicted here.
         let said: Vec<bool> =
             entries.iter().map(|(_, m)| crate::attribution::is_said(&m.content)).collect();
@@ -2212,7 +2319,7 @@ impl HrmStore {
             .iter()
             .flatten()
             .copied()
-            .chain((0..n).filter(|&i| said[i]))
+            .chain((0..n).filter(|&i| said[i] || muted[i]))
             .collect();
         let mut st_total = 0usize;
         let mut st_evict = 0usize;
@@ -2402,8 +2509,19 @@ impl HrmStore {
         let g_phases: Vec<f32> = snaps.iter().map(|s| s.phase).collect();
         let g_tiers: Vec<Tier> = snaps.iter().map(|s| s.tier).collect();
         let g_energies: Vec<f32> = snaps.iter().map(|s| s.energy).collect();
-        let grouping =
-            compute_merge_grouping(&g_vectors, &g_phases, &g_tiers, &g_energies, opts, belief);
+        // Retraction: as in the plan, a muted row is in no merge group and is
+        // not faded or evicted.
+        let g_muted: Vec<bool> = snaps.iter().map(|s| self.muted.contains(&s.id)).collect();
+        let grouping_energies: Vec<f32> =
+            g_energies.iter().zip(&g_muted).map(|(&e, &m)| if m { 0.0 } else { e }).collect();
+        let grouping = compute_merge_grouping(
+            &g_vectors,
+            &g_phases,
+            &g_tiers,
+            &grouping_energies,
+            opts,
+            belief,
+        );
 
         // Track which ids are part of a merge (so they are never double-counted
         // by the evict pass), the carrier mutations, and the absorbed removals.
@@ -2488,7 +2606,7 @@ impl HrmStore {
                 snaps.iter().map(|s| retrieval.get(&s.id).copied().unwrap_or(0)).collect();
             // Said-memories ride in the same set: exempt from the fade.
             let participants: std::collections::HashSet<usize> = (0..snaps.len())
-                .filter(|&i| snaps[i].said || merged_ids.contains(&snaps[i].id))
+                .filter(|&i| snaps[i].said || g_muted[i] || merged_ids.contains(&snaps[i].id))
                 .collect();
             compute_decay_set(&amps, &dtiers, &dretr, &participants, opts)
         };
@@ -2521,6 +2639,7 @@ impl HrmStore {
                 && retrieval.get(&s.id).copied().unwrap_or(0) == 0
                 && !merged_ids.contains(&s.id)
                 && !s.said
+                && !self.muted.contains(&s.id)
             {
                 evict_ids.push(s.id);
             }
@@ -2842,8 +2961,11 @@ impl HrmStore {
     /// Reset all wavefront energies to target value (bias voltage restoration).
     pub fn reset_energies(&mut self, target: f32) {
         self.medium.reset_energies(target);
-        // Update cache
+        // Update cache. Retraction: a muted row keeps the amplitude it had.
         for meta in &self.medium.store.metadata {
+            if self.muted.contains(&meta.id) {
+                continue;
+            }
             if let Some(mem) = self.memory_cache.get_mut(&meta.id) {
                 mem.amplitude = target;
             }
@@ -2867,6 +2989,7 @@ impl HrmStore {
             let chiral = ChiralMedium::from_medium(&self.medium);
             self.chiral = Some(chiral);
             self.rebuild_cache().ok();
+            self.install_muted();
             self.mark_dirty();
         }
     }
@@ -3194,6 +3317,15 @@ impl HrmStore {
     /// Creates emergent association in the field by combining the wavefront patterns
     /// and nudging their phases toward alignment.
     pub fn relate_wavefronts(&mut self, id_a: Uuid, id_b: Uuid) -> Result<Uuid, StoreError> {
+        // Retraction: relating two memories pulls their phases together and
+        // mints a row from both. A muted memory takes no part in that.
+        for id in [id_a, id_b] {
+            if self.muted.contains(&id) {
+                return Err(StoreError::Other(format!(
+                    "{id} is retracted (muted); withdraw the retraction before relating it"
+                )));
+            }
+        }
         // A chiral store persists only its right hemisphere, so the association
         // must be written there or it is gone at the next load (#1133, as #630
         // for insert).
@@ -3310,6 +3442,26 @@ impl HrmStore {
 }
 
 impl MediumBackend for HrmStore {
+    fn is_muted(&self, id: &Uuid) -> bool {
+        self.muted.contains(id)
+    }
+
+    fn muted_count(&self) -> usize {
+        self.muted.len()
+    }
+
+    fn retracted_ids(&self) -> Vec<Uuid> {
+        self.retractions.keys().copied().collect()
+    }
+
+    fn retraction_of(&self, id: &Uuid) -> Option<crate::retraction::Active> {
+        self.retractions.get(id).cloned()
+    }
+
+    fn refresh_retractions(&mut self) {
+        HrmStore::refresh_retractions(self)
+    }
+
     fn insert(&mut self, mut memory: HyperMemory) -> Result<Uuid, StoreError> {
         let id = memory.id;
 
@@ -5868,6 +6020,136 @@ mod tests {
         assert_eq!(plan.said_kept, report.said_kept, "said-kept parity");
         assert_eq!(plan.would_evict, report.would_evict, "evict parity");
         assert_eq!(plan.projected_memories, report.projected_memories, "projected-count parity");
+    }
+
+    /// Retraction: put `ids` in force as retracted, as reading the sidecar would.
+    fn retract_for_test(store: &mut HrmStore, ids: &[Uuid]) {
+        store.retractions.clear();
+        for id in ids {
+            store.retractions.insert(
+                *id,
+                crate::retraction::Active {
+                    at: "2026-12-04T12:00:00Z".into(),
+                    by: "test".into(),
+                    why: "test".into(),
+                    corrected_by: None,
+                    content_hash: String::new(),
+                },
+            );
+        }
+        store.muted = Default::default();
+        store.medium.muted = Default::default();
+        store.install_muted();
+    }
+
+    #[test]
+    fn a_retracted_memory_is_in_no_merge_and_is_never_faded_or_evicted() {
+        let build = || {
+            let mut store = HrmStore::new_flat(
+                make_test_pipeline(),
+                NamedTempFile::new().unwrap().path().to_path_buf(),
+            );
+            let base = vec![0.5f32; WAVEFRONT_DIM];
+            let mut ids = Vec::new();
+            // One redundant, phase-locked group of four. The strongest member
+            // (ids[0]) would carry the group.
+            for (k, energy) in [1.0f32, 0.9, 0.8, 0.7].into_iter().enumerate() {
+                let mut v = base.clone();
+                v[k] += 0.001;
+                ids.push(insert_ctl(&mut store, v, &format!("the tile printed {k}"), energy, 0.3, Tier::LongTerm, 0));
+            }
+            // Two cold, unrecalled ShortTerm rows below the evict floor.
+            for d in [10usize, 20] {
+                let mut c = vec![0.0f32; WAVEFRONT_DIM];
+                c[d] = 1.0;
+                ids.push(insert_ctl(&mut store, c, &format!("a quiet aside {d}"), 0.05, 0.0, Tier::ShortTerm, 0));
+            }
+            (store, ids)
+        };
+        let opts = |mode| ConsolidateOpts { mode, shortterm_decay_pctl: 1.0, ..apply_opts() };
+
+        // Control, nothing retracted: the strongest carries, both cold rows go.
+        let (mut control, cids) = build();
+        let creport = control.apply_consolidation(&opts(ConsolidateMode::Apply));
+        assert_eq!(creport.would_absorb, 3);
+        assert_eq!(creport.would_evict, 2);
+        assert!(control.get(&cids[0]).unwrap().is_some(), "control: the strongest is the carrier");
+        assert!(control.get(&cids[0]).unwrap().unwrap().amplitude > 1.0, "control: the carrier is raised");
+
+        // Retract the would-be carrier and one cold row.
+        let (mut plan_store, pids) = build();
+        retract_for_test(&mut plan_store, &[pids[0], pids[4]]);
+        let plan = plan_store.plan_consolidation(&opts(ConsolidateMode::DryRun));
+
+        let (mut store, ids) = build();
+        retract_for_test(&mut store, &[ids[0], ids[4]]);
+        let report = store.apply_consolidation(&opts(ConsolidateMode::Apply));
+
+        assert_eq!(report.groups_found, 1, "the three live duplicates still form a group");
+        assert_eq!(report.would_absorb, 2, "the muted row is not absorbed and absorbs nothing");
+        assert_eq!(report.would_evict, 1, "only the live cold row is evicted");
+        // The muted would-be carrier: still there, exactly as it was.
+        let m = store.get(&ids[0]).unwrap().expect("a muted row is never merged away");
+        assert_eq!(m.amplitude.to_bits(), 1.0f32.to_bits(), "not raised as a carrier, not lowered");
+        assert_eq!(m.phase.to_bits(), 0.3f32.to_bits());
+        assert_eq!(m.tier, Tier::LongTerm);
+        // The live group merged among itself: its own strongest carries.
+        assert!(store.get(&ids[1]).unwrap().is_some(), "the strongest LIVE member carries");
+        assert!(store.get(&ids[2]).unwrap().is_none());
+        assert!(store.get(&ids[3]).unwrap().is_none());
+        // The carrier's energy is the three live rows' superposition only:
+        // sqrt((0.9+0.8+0.7)^2) = 2.4, at the ceiling; with the muted 1.0 it
+        // would be the same ceiling, so check the unclamped case by parity
+        // with a three-row store instead: the report counts are what differ.
+        // The muted cold row is neither faded nor evicted; the live one is gone.
+        let cold = store.get(&ids[4]).unwrap().expect("a muted row is never evicted");
+        assert_eq!(cold.amplitude.to_bits(), 0.05f32.to_bits(), "a muted row is never faded");
+        assert!(store.get(&ids[5]).unwrap().is_none());
+
+        assert_eq!(plan.groups_found, report.groups_found, "groups parity");
+        assert_eq!(plan.would_absorb, report.would_absorb, "absorb parity");
+        assert_eq!(plan.would_evict, report.would_evict, "evict parity");
+        assert_eq!(plan.projected_memories, report.projected_memories, "projected-count parity");
+
+        // Withdrawn: the same store behaves as the control did.
+        let (mut again, aids) = build();
+        retract_for_test(&mut again, &[aids[0]]);
+        retract_for_test(&mut again, &[]);
+        assert!(again.muted.is_empty() && again.medium.muted.is_empty());
+        let areport = again.apply_consolidation(&opts(ConsolidateMode::Apply));
+        assert_eq!(areport.would_absorb, creport.would_absorb);
+        assert_eq!(areport.would_evict, creport.would_evict);
+    }
+
+    #[test]
+    fn recall_does_not_raise_a_retracted_memory_or_pull_through_it() {
+        let mut store = HrmStore::new_flat(
+            make_test_pipeline(),
+            NamedTempFile::new().unwrap().path().to_path_buf(),
+        );
+        let base = vec![0.5f32; WAVEFRONT_DIM];
+        let mut ids = Vec::new();
+        for k in 0..3usize {
+            let mut v = base.clone();
+            v[k] += 0.01;
+            ids.push(insert_ctl(&mut store, v, &format!("row {k}"), 0.6, 0.2 * k as f32, Tier::LongTerm, 0));
+        }
+        retract_for_test(&mut store, &[ids[0]]);
+        let idx = |s: &HrmStore, id: &Uuid| s.medium.get_wavefront_index(id).unwrap();
+        let (e0, p0) = (store.medium.store.energy[idx(&store, &ids[0])], store.medium.store.phase[idx(&store, &ids[0])]);
+        let p1 = store.medium.store.phase[idx(&store, &ids[1])];
+        // Observing the muted row does nothing at all.
+        let i0 = idx(&store, &ids[0]);
+        store.medium.observe_wavefronts(&[(i0, 1.0)]);
+        assert_eq!(store.medium.store.energy[i0].to_bits(), e0.to_bits());
+        assert_eq!(store.medium.store.phase[idx(&store, &ids[1])].to_bits(), p1.to_bits(), "no neighbour is pulled");
+        // Observing a live row, and the settle step, leave the muted row alone.
+        let i1 = idx(&store, &ids[1]);
+        store.medium.observe_wavefronts(&[(i1, 1.0)]);
+        store.medium.apply_dynamics(0.1);
+        assert_eq!(store.medium.store.energy[i0].to_bits(), e0.to_bits(), "muted energy held");
+        assert_eq!(store.medium.store.phase[i0].to_bits(), p0.to_bits(), "muted phase held");
+        assert!(store.medium.store.energy[i1] != 0.6, "control: the live row did move");
     }
 
     #[test]

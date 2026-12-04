@@ -215,6 +215,14 @@ EXAMPLES:
         )
         .subcommand(passthrough("search", "Literal text search (substring + tokenized)"))
         .subcommand(passthrough("forget", "Remove a memory by id"))
+        .subcommand(passthrough(
+            "retract",
+            "Mute a memory with a separate, chained record (nothing is edited); --withdraw takes it back",
+        ))
+        .subcommand(passthrough(
+            "retractions",
+            "List retractions in force; --verify checks the chain",
+        ))
         .subcommand(passthrough_doc(
             "prune-prefix",
             "Bulk-forget every memory whose content starts with a prefix",

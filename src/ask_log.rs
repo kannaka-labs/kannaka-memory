@@ -311,6 +311,8 @@ mod tests {
             intuition: false,
             age_hours: 1.0,
             layer: 0,
+            retracted: None,
+            corrects: None,
             times_seen: 1,
         }
     }

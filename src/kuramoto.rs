@@ -1008,10 +1008,18 @@ impl KuramotoSync {
         engine: &ResonanceEngine,
         min_cluster_size: usize,
     ) -> Vec<MemoryCluster> {
-        let all = match engine.store.all_memories() {
+        let mut all = match engine.store.all_memories() {
             Ok(mems) => mems,
             Err(_) => return vec![],
         };
+        // Retraction: a muted row synchronizes with nothing, so it is in no
+        // cluster and has no part in which clusters form. Every dream stage
+        // that works from clusters (bridge bonus, cross-cluster hallucination
+        // and wiring, the executive oscillator, chiral handedness) therefore
+        // never reads or writes it.
+        if engine.store.muted_count() > 0 {
+            all.retain(|m| !engine.store.is_muted(&m.id));
+        }
         let n = all.len();
         if n < min_cluster_size {
             return vec![];
