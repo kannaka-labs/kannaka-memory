@@ -1470,8 +1470,8 @@ impl ConsolidationEngine {
     /// describes. `KANNAKA_PRUNE_PER_PAIR=1` restores the old stepping for
     /// comparison runs.
     ///
-    /// Her own words are exempt. A memory of what she said on air or in public
-    /// is skipped here and returned as a conflict (id, number of destructive
+    /// Her own words are exempt. A memory of what she said on air, in public
+    /// or in a private message is skipped here and returned as a conflict (id, number of destructive
     /// pairs) for the dream to report. The other path that ages memories out
     /// (redundant-group merging, retention caps) is not touched by this.
     #[cfg(test)]

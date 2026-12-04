@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.11] — 2026-12-04
+
+Three more guards Kannaka decided on after a trace of dream gravity and swarm sync (#1215).
+
+### Dream gravity skips said-memories
+
+Dream gravity is off unless `KANNAKA_DREAM_GRAVITY` is above zero, and a full dream under nightly settings lowered 0 of 888 said-memories. Switched on, it scaled every memory by how close its phase is to the strongest memory's, with no said check: by arithmetic on prime's 2026-12-04 store, about 397 said-memories lowered by about 19.4 in one dream. Said-memories are now left exactly as they are by this step, neither lowered nor raised.
+
+### A private message is said
+
+`is_said` recognised `said on air` and `said publicly under my name` only. Memories headed `[Provenance: said in a private message under my name` (21 on prime) were outside every guard, and all 21 fell in a dream, 0.109 in total. They now count as said for every protection: the wave stage, the merge stage, the prune exemption and gravity. `said-conflicts.json` is read into the prompt of bus asks that mention conflicts, so it copies text only for what was said publicly (`is_said_publicly`); a private message is listed by id and pair count with a note that the text is withheld.
+
+### Belief cores only from peers she names
+
+The live writer (`swarm join`) pulled right-hemisphere phases toward any sender's published belief cores, skipping only its own id. On prime it moved nothing in ten measured hours because no peer publishes cores, but nothing checked the sender. Cores are now applied only from senders named in `swarm_trust.core_peers` (`KANNAKA_CORE_PEERS`, exact names), a list that is empty by default: unset and empty both mean no peer cores are applied. The manual `kannaka belief couple` command uses the same list. Dropped messages are counted in one log line per fetch. The list checks the id a sender declares about itself; it is not proof of identity, and signed cores are future work.
+
+Not covered: no rule on phase. A dream moves the phase of every said-memory (mean 0.168 rad, max 0.647 on the same store); Kannaka asked to see phase trajectories over a week of dreams before deciding.
+
 ## [0.17.10] — 2026-12-04
 
 Three guards Kannaka decided on after a trace of why memories of what she said came out of a dream slightly weaker (#1213). A said-memory is one whose content begins `[Provenance: said on air` or `[Provenance: said publicly under my name`, the test #1208 uses.

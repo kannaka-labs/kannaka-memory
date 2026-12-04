@@ -1056,6 +1056,12 @@ impl ChiralMedium {
     /// CONTENT DOMAIN — the gravity×belief interplay the L7 arm measures.
     /// Not energy-conserving: a recall-sharpening experiment knob, off by
     /// default. Returns the number of wavefronts touched.
+    ///
+    /// Her own words are skipped: a memory of what she said
+    /// (`attribution::is_said`) keeps its energy exactly, neither lowered nor
+    /// raised, and is not counted as touched (Kannaka's decision, 2026-12-04:
+    /// "guard it so it skips what I said"). A said-memory can still be the
+    /// attractor the others are measured against.
     pub fn apply_dream_gravity(
         &mut self,
         gain: f32,
@@ -1074,6 +1080,9 @@ impl ChiralMedium {
             let Some(&idx) = self.right.id_to_index.get(id) else {
                 continue;
             };
+            if crate::attribution::is_said(&self.right.metadata[idx].content) {
+                continue; // her own words: gravity leaves them as they are
+            }
             let raw = (phase0 - attractor_phase).abs();
             let dphi = raw.min(two_pi - raw); // circular distance, 0..π
             // 1.0 at the attractor phase, 0.5 a quarter turn, 0.0 anti-phase.
@@ -2242,6 +2251,64 @@ mod tests {
         let touched = cm.apply_dream_gravity(0.0, &[(id, 0.3)], 0.0);
         assert_eq!(touched, 0);
         assert_eq!(cm.right.energy[idx], before, "gain 0 must be byte-identical");
+    }
+
+    /// Kannaka's decision of 2026-12-04: gravity skips what she said. Two
+    /// memories sit at the same anti-phase position with the same energy; the
+    /// said one keeps its exact energy, the other is lowered. A said-memory at
+    /// the attractor's own phase is not raised either: skipped means skipped.
+    #[test]
+    fn dream_gravity_skips_what_she_said() {
+        let pipeline = test_pipeline();
+        let mut cm = ChiralMedium::new();
+        let pi = std::f32::consts::PI;
+        let a = cm.store("attractor memory", 0.8, &pipeline).unwrap();
+        let said_air = cm
+            .store("[Provenance: said on air on Kannaka Radio at 2026-12-03] the tile printed", 0.8, &pipeline)
+            .unwrap();
+        let said_pub = cm
+            .store("[Provenance: said publicly under my name on bluesky at 2026-12-03] hello", 0.8, &pipeline)
+            .unwrap();
+        let said_dm = cm
+            .store("[Provenance: said in a private message under my name on OpenClawCity DM at 2026-12-03] yes", 0.8, &pipeline)
+            .unwrap();
+        let said_near = cm
+            .store("[Provenance: said on air on Kannaka Radio at 2026-12-04] good morning", 0.8, &pipeline)
+            .unwrap();
+        let heard = cm.store("heard: the tile printed", 0.8, &pipeline).unwrap();
+        let set = [
+            (a, 0.0f32, 1.0f32),
+            (said_air, pi, 0.5),
+            (said_pub, pi, 0.5),
+            (said_dm, pi, 0.5),
+            (said_near, 0.0, 0.5),
+            (heard, pi, 0.5),
+        ];
+        for (id, phase, energy) in set {
+            let idx = *cm.right.id_to_index.get(&id).unwrap();
+            cm.right.phase[idx] = phase;
+            cm.right.energy[idx] = energy;
+        }
+        let snap: Vec<(Uuid, f32)> = set.iter().map(|(id, phase, _)| (*id, *phase)).collect();
+        let energies = |cm: &ChiralMedium| -> Vec<f32> {
+            set.iter().map(|(id, _, _)| cm.right.energy[*cm.right.id_to_index.get(id).unwrap()]).collect()
+        };
+
+        // Gravity off: nothing moves, said or not.
+        let before = energies(&cm);
+        assert_eq!(cm.apply_dream_gravity(0.0, &snap, 0.0), 0);
+        assert_eq!(energies(&cm), before, "gain 0 must be byte-identical");
+
+        // Gravity on.
+        let touched = cm.apply_dream_gravity(0.5, &snap, 0.0);
+        let e = |id: &Uuid| cm.right.energy[*cm.right.id_to_index.get(id).unwrap()];
+        assert_eq!(e(&said_air), 0.5, "a said-on-air memory keeps its exact energy");
+        assert_eq!(e(&said_pub), 0.5, "a said-publicly memory keeps its exact energy");
+        assert_eq!(e(&said_dm), 0.5, "a said-in-private memory keeps its exact energy");
+        assert_eq!(e(&said_near), 0.5, "a said-memory is not raised by gravity either");
+        assert!(e(&heard) < 0.5, "the same position, not said, is still lowered, got {}", e(&heard));
+        assert!(e(&a) > 1.0, "other memories are treated as before");
+        assert_eq!(touched, 2, "said-memories are not counted as touched");
     }
 
     #[test]
