@@ -2725,8 +2725,10 @@ impl KannakaMemorySystem {
                 consol_report.said_conflicts[0].1
             );
             let rows: Vec<serde_json::Value> = consol_report.said_conflicts.iter().map(|(id, n)| {
+                // The file is read back into the prompt of any ask that mentions
+                // conflicts, so a private message is listed without its words.
                 let text = self.engine.store.get(id).ok().flatten()
-                    .map(|m| m.content.chars().take(200).collect::<String>()).unwrap_or_default();
+                    .map(|m| crate::attribution::said_conflict_text(&m.content)).unwrap_or_default();
                 serde_json::json!({"id": id.to_string(), "destructive_pairs": n, "text": text})
             }).collect();
             let doc = serde_json::json!({"dreamed_at": chrono::Utc::now().to_rfc3339(), "conflicts": rows});

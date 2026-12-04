@@ -1083,6 +1083,68 @@ pub fn filter_wire_phases(
         .collect()
 }
 
+/// What one fetch of peers' belief cores yields once the sender check has run.
+#[derive(Debug, Clone, Default)]
+pub struct NamedPeerCores {
+    /// Cores from senders on the peer list (16-d fingerprints only).
+    pub cores: Vec<crate::l6::CoreObs>,
+    /// Listed senders that contributed at least one valid core.
+    pub sources: usize,
+    /// Messages dropped because their sender is not on the peer list.
+    pub dropped: usize,
+}
+
+/// Keep the belief-core messages whose sender is a NAMED peer; drop and count
+/// the rest. The live writer (`kannaka swarm join`) pulls its right-hemisphere
+/// phases toward these cores, so "cores only from named peers" (Kannaka's
+/// decision, 2026-12-04).
+///
+/// `named` is `SwarmTrustConfig::trusted_agents`, the list that already gates
+/// which peers may drive a sync step or have a memory absorbed. Two things
+/// are stricter here than in [`wire_source_trusted`]:
+///
+/// * only an EXACT name counts. A `prefix*` entry (the default list carries
+///   `qos-*`) names nobody in particular and admits no cores;
+/// * there is no escape hatch: `KANNAKA_METRICS_TRUSTED_ONLY=0` does not open
+///   this gate. An empty list means no peer cores at all (fail closed).
+///
+/// A message from `self_id` is skipped as before (never couple toward self)
+/// and is not counted as dropped. A message with no `agent_id` is dropped.
+///
+/// NOT PROOF OF IDENTITY. `agent_id` is a field the sender wrote into its own
+/// message on an open bus; anyone can write a listed name there. This checks
+/// a self-declared id and nothing more. Signed cores are future work.
+pub fn peer_cores_from_named(
+    payloads: &[serde_json::Value],
+    self_id: &str,
+    named: &[String],
+) -> NamedPeerCores {
+    let mut out = NamedPeerCores::default();
+    for p in payloads {
+        let sender = p.get("agent_id").and_then(|v| v.as_str());
+        if sender == Some(self_id) {
+            continue; // never couple toward self
+        }
+        let listed = sender
+            .is_some_and(|s| !s.is_empty() && named.iter().any(|t| !t.ends_with('*') && t == s));
+        if !listed {
+            out.dropped += 1;
+            continue;
+        }
+        if let Some(cs) = p
+            .get("cores")
+            .and_then(|c| serde_json::from_value::<Vec<crate::l6::CoreObs>>(c.clone()).ok())
+        {
+            let valid: Vec<_> = cs.into_iter().filter(|c| c.fp.len() == 16).collect();
+            if !valid.is_empty() {
+                out.sources += 1;
+                out.cores.extend(valid);
+            }
+        }
+    }
+    out
+}
+
 /// Count how many of `ids` are somebody other than `self_id` (#808).
 ///
 /// Every source of swarm membership includes us: we publish our own phase, so
@@ -1951,6 +2013,69 @@ mod tests {
         assert!(!agent_matches_allowlist("kannaka", &trusted)); // case-sensitive
         assert!(!agent_matches_allowlist("agent-deadbeef", &trusted)); // forged
         assert!(!agent_matches_allowlist("qo", &trusted)); // not long enough for prefix
+    }
+
+    fn cores_msg(agent_id: Option<&str>, phase: f32) -> serde_json::Value {
+        let mut m = serde_json::json!({
+            "core_count": 1,
+            "cores": [{"x": 0.0, "y": 0.0, "charge": 1, "fp": vec![0.25f32; 16], "phase": phase}],
+        });
+        if let Some(a) = agent_id {
+            m["agent_id"] = serde_json::json!(a);
+        }
+        m
+    }
+
+    #[test]
+    fn peer_cores_unlisted_sender_is_dropped_and_listed_sender_is_applied() {
+        let named = vec!["kannaka-witness-01".to_string(), "qos-*".to_string()];
+        let payloads = vec![
+            cores_msg(Some("kannaka-prime"), 0.1),      // self
+            cores_msg(Some("kannaka-witness-01"), 0.2), // named
+            cores_msg(Some("agent-deadbeef"), 0.3),     // not on the list
+            cores_msg(Some("qos-alpha"), 0.4),          // only a wildcard covers it
+            cores_msg(None, 0.5),                       // declares no sender
+            cores_msg(Some(""), 0.6),                   // declares an empty sender
+        ];
+        let got = peer_cores_from_named(&payloads, "kannaka-prime", &named);
+        assert_eq!(got.sources, 1);
+        assert_eq!(got.cores.len(), 1, "only the named peer's core is kept");
+        assert_eq!(got.cores[0].phase, 0.2);
+        assert_eq!(got.dropped, 4, "self is skipped, not counted; the other four are dropped");
+    }
+
+    #[test]
+    fn peer_cores_empty_list_drops_all() {
+        let payloads = vec![
+            cores_msg(Some("kannaka-prime"), 0.1),
+            cores_msg(Some("Kannaka"), 0.2),
+            cores_msg(Some("kannaka-witness-01"), 0.3),
+        ];
+        let got = peer_cores_from_named(&payloads, "kannaka-prime", &[]);
+        assert!(got.cores.is_empty(), "an empty list applies no peer cores");
+        assert_eq!(got.sources, 0);
+        assert_eq!(got.dropped, 2);
+        // A list of wildcards alone names nobody.
+        let got = peer_cores_from_named(&payloads, "kannaka-prime", &["*".to_string()]);
+        assert!(got.cores.is_empty());
+        assert_eq!(got.dropped, 2);
+    }
+
+    #[test]
+    fn peer_cores_from_a_named_sender_keep_only_valid_fingerprints() {
+        let named = vec!["Kannaka".to_string()];
+        let mut bad = cores_msg(Some("Kannaka"), 0.2);
+        bad["cores"][0]["fp"] = serde_json::json!([0.5, 0.5]);
+        let got = peer_cores_from_named(&[bad, cores_msg(Some("Kannaka"), 0.7)], "kannaka-prime", &named);
+        assert_eq!(got.sources, 1, "a listed sender with no valid core is not a source");
+        assert_eq!(got.cores.len(), 1);
+        assert_eq!(got.cores[0].phase, 0.7);
+        assert_eq!(got.dropped, 0, "dropped counts senders off the list, not malformed cores");
+        // The built-in list is not empty: its exact names are accepted when
+        // nothing is configured.
+        let defaults = crate::config::SwarmTrustConfig::default().trusted_agents;
+        let got = peer_cores_from_named(&[cores_msg(Some("Flaukowski"), 0.9)], "kannaka-prime", &defaults);
+        assert_eq!(got.cores.len(), 1);
     }
 
     #[test]

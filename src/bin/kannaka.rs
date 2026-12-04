@@ -6566,27 +6566,26 @@ fn main() {
                             // (2) fetch peers' cores + couple toward them.
                             match transport.get_peer_cores(None) {
                                 Ok(payloads) => {
-                                    let mut peer_cores: Vec<kannaka_memory::l6::CoreObs> = Vec::new();
-                                    let mut sources = 0usize;
-                                    for p in &payloads {
-                                        if p.get("agent_id").and_then(|v| v.as_str())
-                                            == Some(my_agent_id.as_str())
-                                        {
-                                            continue; // never couple toward self
-                                        }
-                                        if let Some(cs) = p.get("cores").and_then(|c| {
-                                            serde_json::from_value::<Vec<kannaka_memory::l6::CoreObs>>(
-                                                c.clone(),
-                                            )
-                                            .ok()
-                                        }) {
-                                            let valid: Vec<_> =
-                                                cs.into_iter().filter(|c| c.fp.len() == 16).collect();
-                                            if !valid.is_empty() {
-                                                sources += 1;
-                                                peer_cores.extend(valid);
-                                            }
-                                        }
+                                    // Cores only from named peers (Kannaka's decision,
+                                    // 2026-12-04): the sender must be an exact name in
+                                    // swarm_trust.trusted_agents (KANNAKA_TRUSTED_AGENTS).
+                                    // An empty list applies no peer cores. This checks the
+                                    // id a sender DECLARES in its own message; it is not
+                                    // proof of identity. Signed cores are future work.
+                                    // What a listed peer's cores do to phases is unchanged.
+                                    let kannaka_memory::NamedPeerCores {
+                                        cores: mut peer_cores,
+                                        sources,
+                                        dropped,
+                                    } = kannaka_memory::peer_cores_from_named(
+                                        &payloads,
+                                        &my_agent_id,
+                                        &cfg.swarm_trust.trusted_agents,
+                                    );
+                                    if dropped > 0 {
+                                        println!(
+                                            "[swarm] dropped {dropped} belief-core messages from senders not on the peer list"
+                                        );
                                     }
                                     peer_cores.truncate(1024); // bound O(n×cores) on the 1-core box
                                     if !peer_cores.is_empty() {
