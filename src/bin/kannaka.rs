@@ -4771,29 +4771,21 @@ fn main() {
                         // O(wavefronts × cores) matching on the 1-core box.
                         const MAX_PEER_CORES: usize = 1024;
                         let self_id = cfg.agent.id.clone();
-                        let mut peer_cores: Vec<kannaka_memory::l6::CoreObs> = Vec::new();
-                        let mut sources = 0usize;
-                        for p in &payloads {
-                            if p.get("agent_id").and_then(|v| v.as_str()) == Some(self_id.as_str()) {
-                                continue; // never couple toward self
-                            }
-                            if let Some(cs) = p
-                                .get("cores")
-                                .and_then(|c| serde_json::from_value::<Vec<kannaka_memory::l6::CoreObs>>(c.clone()).ok())
-                            {
-                                let valid: Vec<_> = cs.into_iter().filter(|c| c.fp.len() == 16).collect();
-                                if !valid.is_empty() {
-                                    sources += 1;
-                                    peer_cores.extend(valid);
-                                }
-                            }
+                        // The same guard as the live writer (Kannaka, 2026-12-04):
+                        // cores only from senders named in swarm_trust.core_peers
+                        // (KANNAKA_CORE_PEERS), empty by default, `--from` included.
+                        // A declared id, not proof of identity.
+                        let kannaka_memory::NamedPeerCores { cores: mut peer_cores, sources, dropped } =
+                            kannaka_memory::peer_cores_from_named(&payloads, &self_id, &cfg.swarm_trust.core_peers);
+                        if dropped > 0 {
+                            println!("[swarm] dropped {dropped} belief-core messages from senders not on the peer list");
                         }
                         if peer_cores.len() > MAX_PEER_CORES {
                             eprintln!("[couple] capping {} peer cores → {MAX_PEER_CORES}", peer_cores.len());
                             peer_cores.truncate(MAX_PEER_CORES);
                         }
                         if peer_cores.is_empty() {
-                            println!("no peer cores to couple toward — run `kannaka swarm cores publish` on peers first.");
+                            println!("no peer cores to couple toward — peers publish with `kannaka swarm cores publish`, and only senders named in swarm_trust.core_peers (KANNAKA_CORE_PEERS; empty by default) are used.");
                         } else if dry_run {
                             // Read-only: show the live match-cosine distribution so the
                             // operator can pick min_cos from data (no lock, no mutation).
@@ -6568,8 +6560,9 @@ fn main() {
                                 Ok(payloads) => {
                                     // Cores only from named peers (Kannaka's decision,
                                     // 2026-12-04): the sender must be an exact name in
-                                    // swarm_trust.trusted_agents (KANNAKA_TRUSTED_AGENTS).
-                                    // An empty list applies no peer cores. This checks the
+                                    // swarm_trust.core_peers (KANNAKA_CORE_PEERS), empty
+                                    // by default: until she names a peer, nobody's cores
+                                    // are applied. This checks the
                                     // id a sender DECLARES in its own message; it is not
                                     // proof of identity. Signed cores are future work.
                                     // What a listed peer's cores do to phases is unchanged.
@@ -6580,7 +6573,7 @@ fn main() {
                                     } = kannaka_memory::peer_cores_from_named(
                                         &payloads,
                                         &my_agent_id,
-                                        &cfg.swarm_trust.trusted_agents,
+                                        &cfg.swarm_trust.core_peers,
                                     );
                                     if dropped > 0 {
                                         println!(

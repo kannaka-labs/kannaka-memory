@@ -390,6 +390,17 @@ fn default_entropy_source() -> String {
 pub struct SwarmTrustConfig {
     #[serde(default = "default_trusted_agents")]
     pub trusted_agents: Vec<String>,
+    /// Peers whose published belief cores this node's phases may be pulled
+    /// toward (`kannaka swarm join` coupling and `kannaka belief couple`).
+    /// Exact agent ids only: no `prefix*` wildcards. **DEFAULT EMPTY**: unset
+    /// and empty both mean no peer cores are applied ("Until I name them
+    /// deliberately, the default is nobody", Kannaka, 2026-12-04). Separate
+    /// from `trusted_agents`, whose built-in names do not count here.
+    /// The check is on the id a sender declares in its own message; it is not
+    /// proof of identity. env: `KANNAKA_CORE_PEERS` (comma-separated, REPLACES
+    /// the list).
+    #[serde(default)]
+    pub core_peers: Vec<String>,
     #[serde(default = "default_true")]
     pub metrics_trusted_only: bool,
     #[serde(default = "default_wire_trust_cap")]
@@ -449,6 +460,7 @@ impl Default for SwarmTrustConfig {
     fn default() -> Self {
         Self {
             trusted_agents: default_trusted_agents(),
+            core_peers: Vec::new(),
             metrics_trusted_only: true,
             wire_trust_cap: default_wire_trust_cap(),
             trust_threshold: default_trust_threshold(),
@@ -462,6 +474,12 @@ impl Default for SwarmTrustConfig {
             accrual_alpha: default_accrual_alpha(),
         }
     }
+}
+
+/// `KANNAKA_CORE_PEERS`: comma-separated exact agent ids, trimmed, empties
+/// dropped.
+fn parse_core_peers(v: &str) -> Vec<String> {
+    v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
 }
 
 fn default_trusted_agents() -> Vec<String> {
@@ -980,6 +998,12 @@ impl KannakaConfig {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
+        }
+        // Belief-core peers: KANNAKA_CORE_PEERS is a comma-separated list of
+        // exact agent ids that REPLACES the configured list (empty entries
+        // dropped, whitespace trimmed). Unset or all-empty: nobody.
+        if let Ok(v) = std::env::var("KANNAKA_CORE_PEERS") {
+            self.swarm_trust.core_peers = parse_core_peers(&v);
         }
         if let Ok(v) = std::env::var("KANNAKA_METRICS_TRUSTED_ONLY") {
             let v = v.trim().to_ascii_lowercase();
@@ -5569,11 +5593,26 @@ id = \"from-config\"
             RetentionRule { cap: Some(500), ttl_days: Some(7.5) },
         );
         cfg.swarm_trust.trusted_agents = vec!["kannaka-prime".to_string(), "OracleCheeks".to_string()];
+        cfg.swarm_trust.core_peers = vec!["kannaka-witness-01".to_string()];
         cfg.swarm_trust.wire_trust_cap = 0.42;
         cfg.ghostsignals.token = "gs-token-on-file".to_string();
         cfg.ghostsignals.enabled = true;
         cfg.hrm.path = "/var/oled/kannaka/kannaka.hrm".to_string();
         cfg
+    }
+
+    /// Belief-core peers default to nobody: the built-in `trusted_agents`
+    /// names are not core peers, and a config file without the key is empty.
+    #[test]
+    fn core_peers_default_to_nobody() {
+        let d = SwarmTrustConfig::default();
+        assert!(d.core_peers.is_empty());
+        assert!(!d.trusted_agents.is_empty(), "the other list keeps its built-in names");
+        let from_file: SwarmTrustConfig = toml::from_str("trusted_agents = [\"Kannaka\"]\n").unwrap();
+        assert!(from_file.core_peers.is_empty(), "an absent key is an empty list");
+        assert!(parse_core_peers("").is_empty());
+        assert!(parse_core_peers(" , ,").is_empty());
+        assert_eq!(parse_core_peers(" a , b,,"), vec!["a".to_string(), "b".to_string()]);
     }
 
     fn assert_lived_in_values_survived(back: &KannakaConfig, what: &str) {
@@ -5592,6 +5631,7 @@ id = \"from-config\"
         assert_eq!(rule.cap, Some(500), "{what}");
         assert_eq!(rule.ttl_days, Some(7.5), "{what}");
         assert_eq!(back.swarm_trust.trusted_agents, want.swarm_trust.trusted_agents, "{what}");
+        assert_eq!(back.swarm_trust.core_peers, want.swarm_trust.core_peers, "{what}");
         assert_eq!(back.swarm_trust.wire_trust_cap, want.swarm_trust.wire_trust_cap, "{what}");
         assert_eq!(back.ghostsignals.token, want.ghostsignals.token, "{what}: hub token must survive");
         assert!(back.ghostsignals.enabled, "{what}");

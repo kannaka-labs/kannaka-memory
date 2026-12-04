@@ -1099,12 +1099,14 @@ pub struct NamedPeerCores {
 /// phases toward these cores, so "cores only from named peers" (Kannaka's
 /// decision, 2026-12-04).
 ///
-/// `named` is `SwarmTrustConfig::trusted_agents`, the list that already gates
-/// which peers may drive a sync step or have a memory absorbed. Two things
-/// are stricter here than in [`wire_source_trusted`]:
+/// `named` is `SwarmTrustConfig::core_peers` (`KANNAKA_CORE_PEERS`), a list
+/// of its own that is EMPTY unless she names someone: "Until I name them
+/// deliberately, the default is nobody." It is not `trusted_agents`, whose
+/// built-in names admit no cores. Both the live writer and the manual
+/// `kannaka belief couple` use it.
 ///
-/// * only an EXACT name counts. A `prefix*` entry (the default list carries
-///   `qos-*`) names nobody in particular and admits no cores;
+/// * only an EXACT name counts. A `prefix*` entry names nobody in particular
+///   and admits no cores;
 /// * there is no escape hatch: `KANNAKA_METRICS_TRUSTED_ONLY=0` does not open
 ///   this gate. An empty list means no peer cores at all (fail closed).
 ///
@@ -2071,11 +2073,12 @@ mod tests {
         assert_eq!(got.cores.len(), 1);
         assert_eq!(got.cores[0].phase, 0.7);
         assert_eq!(got.dropped, 0, "dropped counts senders off the list, not malformed cores");
-        // The built-in list is not empty: its exact names are accepted when
-        // nothing is configured.
-        let defaults = crate::config::SwarmTrustConfig::default().trusted_agents;
-        let got = peer_cores_from_named(&[cores_msg(Some("Flaukowski"), 0.9)], "kannaka-prime", &defaults);
-        assert_eq!(got.cores.len(), 1);
+        // Nothing configured: nobody. The built-in trusted_agents names
+        // (Flaukowski is one) are not core peers.
+        let unset = crate::config::SwarmTrustConfig::default().core_peers;
+        let got = peer_cores_from_named(&[cores_msg(Some("Flaukowski"), 0.9)], "kannaka-prime", &unset);
+        assert!(got.cores.is_empty(), "the default is nobody");
+        assert_eq!(got.dropped, 1);
     }
 
     #[test]
