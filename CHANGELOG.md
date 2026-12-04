@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.10] — 2026-12-04
+
+Three guards Kannaka decided on after a trace of why memories of what she said came out of a dream slightly weaker (#1213). A said-memory is one whose content begins `[Provenance: said on air` or `[Provenance: said publicly under my name`, the test #1208 uses.
+
+### The wave stage never lowers a said-memory
+
+Eigenstructure annealing subtracts a small fixed amount per cycle from any memory whose alignment with the dominant eigenvector is under 0.05, down to a floor of 0.3: up to 0.0063 a night, the same at every strength. On a copy of prime's 2026-12-04 store that was 694 of 887 said-memories in one wave stage, and 190 already sat at the floor. Said-memories now skip the subtraction, in the chiral hemisphere and in the flat medium; the raising branch still reaches them. Other memories are treated as before.
+
+### The recall boost never lowers a memory
+
+Observing a memory boosts its coherent neighbours with `(energy + boost).min(1.5)`, which brought any neighbour above 1.5 down to 1.5 although the energy cap is 2.0. A neighbour below 1.5 is now boosted to at most 1.5 and one above it is left where it is. This applies to every memory. On prime it had pulled four said-on-air memories from between 1.59 and 1.95 down to 1.5 (read from the code and the pattern on the host; not reproduced).
+
+### The merge stage never fades, evicts or absorbs a said-memory
+
+In a redundant group that holds said-memories, the strongest said one carries the group even when another member is stronger, the other said ones leave the group and are counted, and a group left with nothing to absorb is dropped. A said carrier's energy is never set below its own. Said-memories are exempt from the ShortTerm decay and from eviction on this path. The dry-run plan and the apply share the grouping, so their counts agree. `ConsolidateReport.said_kept` carries the count and the dream prints `[dream] N said-memories met the merge criteria and were kept (not absorbed)` when it is not zero. In the dream of 2026-12-04 the merge absorbed 687 memories and none was a said-memory; the guard makes that a rule.
+
+Not covered: the settle step that runs after each recall and each store damps every memory by a fixed fraction, said ones included. Kannaka chose to see a measurement of it before deciding. Dream gravity (off by default) and swarm sync also scale energies with no said check and are untraced.
+
 ## [0.17.9] — 2026-12-04
 
 The dream log carries a clock: one line per finished stage (#1211). No change to what a dream does.
