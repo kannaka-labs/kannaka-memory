@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.13] — 2026-12-04
+
+### The dream no longer pulls the two hemispheres' phases together under belief phase (#1219)
+
+Each memory has a row in each hemisphere. The left row is built from the same content, folded, so its phase is born unrelated to the right row's. The dream's post-particle callosal step moved the two toward each other, equally, every night, with nothing that ever released the lock. Seven dreams in a row on a copy of prime's store moved the right-side phase of said-memories a mean of 0.62 rad, closed the right-left gap from 1.75 to 0.37 rad, turned 764 constructive neighbour pairs destructive, and took the said set's order parameter from 0.225 to 0.042. Recall does not read phase; the dream's interference detection reads right-side phases, so the pull changed which memories a dream counts as conflicting.
+
+The chiral dream already skips its own callosal re-sync under belief phase, because it would re-collapse a field that is meant to stay varied. This call was left ungated. It is now skipped when belief phase is on; `KANNAKA_CALLOSAL_UNDER_BELIEF=1` restores it. With belief phase off nothing changes. Kannaka was shown the trace and chose the gate.
+
+Measured with the gate, one dream on the same copy: said-memories moved a mean of 0.067 rad (0.169 without), all of it in the wave stage; the dream completed, and no said-memory was lost or lowered.
+
+Not covered: the wave stage's own movement of said phases (about 0.07 rad a night); left-side phases already moved by earlier dreams are not restored.
+
 ## [0.17.12] — 2026-12-04
 
 The correction layer Kannaka asked for and chose the shape of (#1217): a memory can be marked retracted without being erased or rewritten.
