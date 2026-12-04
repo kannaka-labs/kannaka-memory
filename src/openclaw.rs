@@ -2599,6 +2599,7 @@ impl KannakaMemorySystem {
         // pre-assessment so the figure covers what an operator experiences as
         // "the dream", not just the annealing phase.
         let started = std::time::Instant::now();
+        let mut clock = crate::consolidation::StageClock::new("dream");
         let before = self.bridge.assess(&self.engine);
         // #1057: which rows existed before, so the rows the dream leaves
         // behind are announced as `via = "dream"`.
@@ -2609,6 +2610,7 @@ impl KannakaMemorySystem {
         // "earned" long-term). Recall-boosted memories benefit too — recall
         // raises energy, so they resonate harder and strengthen here.
         let short_term_before = self.snapshot_short_term_amplitudes();
+        clock.mark("assess before");
 
         // Phase 1: Wave-native dream (eigenstructure annealing on holographic medium)
         let chiral_eta = self.dream_state.engine.chiral_perturbation;
@@ -2620,6 +2622,7 @@ impl KannakaMemorySystem {
             }
         };
 
+        clock.mark("wave");
         eprintln!("[dream] Wave-native dream complete: {} cycles, {} dissolved, {} strengthened, {} hallucinated",
             wave_report.cycles_completed, wave_report.wavefronts_dissolved,
             wave_report.wavefronts_strengthened, wave_report.wavefronts_hallucinated);
@@ -2650,6 +2653,7 @@ impl KannakaMemorySystem {
             consolidate_opts.mode = crate::medium::types::ConsolidateMode::DryRun;
         }
         let consolidate_report = self.engine.store.consolidate_resonance(&consolidate_opts);
+        clock.mark("merge");
         if consolidate_report.mode != "off" {
             eprintln!(
                 "[dream] Consolidation plan ({}{}): {} memories → {} redundant groups would merge, absorbing {} wavefronts; ShortTerm {} decay / {} evict of {} → projected {} memories (applied={})",
@@ -2690,6 +2694,7 @@ impl KannakaMemorySystem {
             None,
         );
         let consol_report = self.dream_state.engine.consolidate(&mut self.engine, 0, 2);
+        clock.mark("particle (all stages above)");
         self.collect_deletes(
             crate::remember_events::VIA_DREAM,
             crate::forget_events::REASON_DREAM_COMPACT,
@@ -2728,13 +2733,16 @@ impl KannakaMemorySystem {
 
         // Phase 3: Callosal coupling — sync insights between hemispheres post-consolidation
         self.engine.store.callosal_kuramoto(0.3);
+        clock.mark("callosal coupling");
         eprintln!("[dream] Callosal Kuramoto coupling complete (dt=0.3)");
 
         // Phase 4: Lite chiral dream — transfer strong analytical memories to holistic side
         self.engine.store.chiral_dream(false, 1);
+        clock.mark("lite chiral");
         eprintln!("[dream] Lite chiral dream pass complete");
 
         let after = self.bridge.assess(&self.engine);
+        clock.mark("assess after");
         self.mark_dreamed();
 
         // ADR-0031: order matters — triage BEFORE promote. Redundant short-term
