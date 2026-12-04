@@ -446,6 +446,38 @@ impl Default for ConsolidationEngine {
     }
 }
 
+/// A wall clock for the dream log: one line per finished stage, with the time
+/// that stage took and the time since the phase began. A dream that is stopped
+/// from outside (the nightly `timeout`) leaves the lines of the stages that
+/// finished, so the log says where the time went. Printing only; no stage
+/// reads it.
+pub(crate) struct StageClock {
+    phase: &'static str,
+    began: Instant,
+    last: Instant,
+}
+
+impl StageClock {
+    pub(crate) fn new(phase: &'static str) -> Self {
+        let now = Instant::now();
+        StageClock { phase, began: now, last: now }
+    }
+
+    pub(crate) fn mark(&mut self, stage: &str) {
+        let now = Instant::now();
+        eprintln!(
+            "[dream] clock {} / {}: {:.1} s (phase so far {:.1} s) at {}",
+            self.phase,
+            stage,
+            now.duration_since(self.last).as_secs_f64(),
+            now.duration_since(self.began).as_secs_f64(),
+            Utc::now().format("%H:%M:%SZ"),
+        );
+        self.last = now;
+    }
+}
+
+
 impl ConsolidationEngine {
     /// Run a full 9-stage consolidation cycle on memories at the given layer range.
     ///
@@ -472,6 +504,7 @@ impl ConsolidationEngine {
         max_layer: u8,
     ) -> ConsolidationReport {
         let start = Instant::now();
+        let mut clock = StageClock::new("particle");
         let mut report = ConsolidationReport::default();
         // Wall-clock instant the cycle began, captured BEFORE stage_prune ghosts
         // anything. stage_compact_ghosts uses it to never hard-delete a memory in
@@ -480,19 +513,23 @@ impl ConsolidationEngine {
 
         // Stage 1: REPLAY � collect working set of memories in layer range
         let working_set = self.stage_replay(engine, min_layer, max_layer);
+        clock.mark("replay");
         report.memories_replayed = working_set.len();
 
         // Stage 2: DETECT � find interference patterns
         let pairs = self.stage_detect(engine, &working_set);
+        clock.mark("detect");
         report.interference_pairs_found = pairs.len();
         report.constructive_pairs = pairs.iter().filter(|p| p.kind == Interference::Constructive).count();
         report.destructive_pairs = pairs.iter().filter(|p| p.kind == Interference::Destructive).count();
 
         // Stage 3: BUNDLE � create summary vectors per layer
         report.bundles_created = self.stage_bundle(engine, &working_set, max_layer);
+        clock.mark("bundle");
 
         // Stage 4: STRENGTHEN -- boost constructive pairs
         report.memories_strengthened = self.stage_strengthen(engine, &pairs);
+        clock.mark("strengthen");
 
         // Stage 4.5: SYNC -- Kuramoto phase synchronization, OR
         //                    interference-driven phase relaxation (env-gated).
@@ -506,22 +543,27 @@ impl ConsolidationEngine {
         } else {
             self.stage_sync(engine, &working_set)
         };
+        clock.mark("sync");
         report.clusters_synced = clusters_synced;
         report.sync_order_improvement = order_improvement;
 
         // Stage 4.6: XI_REPULSION -- Apply Xi-based memory separation
         self.stage_xi_repulsion(engine, &working_set);
+        clock.mark("xi_repulsion");
 
         // Stage 5: HALLUCINATE -- generate cross-cluster bridges BEFORE pruning.
         // Hallucination needs access to all living memories across clusters;
         // pruning ghosts low-amplitude memories that still carry topological info.
         report.hallucinations_created = self.stage_hallucinate(engine, &working_set);
+        clock.mark("hallucinate");
 
         // Stage 6: PRUNE -- weaken destructive pairs
         (report.memories_pruned, report.said_conflicts) = self.stage_prune_reported(engine, &pairs);
+        clock.mark("prune (dampening, said-conflict check)");
 
         // Stage 6b: TRANSFER -- promote old memories to deeper layers
         report.memories_transferred = self.stage_transfer(engine);
+        clock.mark("transfer");
 
         // Stage 6b': RETENTION TRIAGE (ADR-0054) -- enforce declared per-prefix
         // cap/TTL policy by GHOSTING (never hard-deleting) the lowest-value
@@ -529,6 +571,7 @@ impl ConsolidationEngine {
         // ADR-0037 recovery window before any hard delete. Dark by default:
         // requires KANNAKA_TRIAGE=1 AND a non-empty [retention] table.
         report.retention_ghosted = self.stage_retention_triage(engine);
+        clock.mark("retention_triage");
 
         // Stage 6c: COMPACT -- reclaim long-ghosted memories (#361). Pruning only
         // soft-deletes (amplitude=0.0); without this sweep ghosts re-serialize
@@ -536,9 +579,11 @@ impl ConsolidationEngine {
         // O(n³) recall + eigendecomp. Deletes only ghosts that have stayed at
         // zero past the recovery window, never pinned/summary memories.
         report.ghosts_reclaimed = self.stage_compact_ghosts(engine, cycle_started_at);
+        clock.mark("compact_ghosts");
 
         // Stage 7: WIRE -- create skip links for cross-layer constructive pairs
         report.skip_links_created = self.stage_wire(engine, &pairs, &working_set);
+        clock.mark("wire");
 
         // Stage 9: CHIRAL_PERTURBATION -- break lock-step synchronization
         if self.chiral_perturbation > 0.0 {
@@ -547,11 +592,13 @@ impl ConsolidationEngine {
 
         // Stage 10: KANNAKTOPUS — executive oscillator that focuses attention on weak topology
         let (kannaktopus_actions, kannaktopus_targets) = self.stage_kannaktopus(engine, &working_set, &report);
+        clock.mark("chiral_perturbation + kannaktopus");
         report.kannaktopus_actions = kannaktopus_actions;
         report.kannaktopus_targets = kannaktopus_targets;
 
         // EXP-003: Compute final order parameter and record it
         let final_r = self.compute_global_order_parameter(engine, &working_set);
+        clock.mark("order_parameter");
         report.final_order_parameter = final_r;
 
         report.duration_ms = start.elapsed().as_millis() as u64;
