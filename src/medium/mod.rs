@@ -51,6 +51,10 @@ pub struct Medium {
     pub(crate) total_energy_added: f32,
     /// Total energy that has been dampened during dynamics (for wisdom calculation)
     pub(crate) total_energy_dampened: f32,
+    /// Rows muted by a retraction (`crate::retraction`). Set by the store from
+    /// the retractions sidecar; never saved. Empty unless something is
+    /// retracted.
+    pub(crate) muted: crate::retraction::MutedRows,
 }
 
 impl Medium {
@@ -62,6 +66,7 @@ impl Medium {
             visual_codebook: Codebook::new(VISUAL_FEATURE_DIM, WAVEFRONT_DIM, VISUAL_CODEBOOK_SEED),
             total_energy_added: 0.0,
             total_energy_dampened: 0.0,
+            muted: Default::default(),
         }
     }
 
@@ -71,6 +76,14 @@ impl Medium {
     #[inline]
     pub fn wavefront_count(&self) -> usize {
         self.store.count()
+    }
+
+    /// Which active rows are muted by a retraction; `None` when none are.
+    pub(crate) fn muted_mask(&self) -> Option<Vec<bool>> {
+        crate::retraction::mask(
+            &self.muted,
+            self.store.metadata.iter().take(self.store.count()).map(|m| &m.id),
+        )
     }
 
     /// Current allocated tensor capacity (rows).

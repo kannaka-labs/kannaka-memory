@@ -47,11 +47,23 @@ impl Medium {
         // Compute pairwise interference matrix
         let interference_matrix = self.compute_interference_matrix(threshold);
 
+        // Retraction: a muted row neither feeds nor is fed, keeps the
+        // amplitude and phase it had, and is not counted in the field size.
+        let muted = self.muted_mask();
+        let is_muted = |i: usize| muted.as_ref().is_some_and(|m| m[i]);
+        let n_live = match &muted {
+            Some(m) => m.iter().filter(|&&b| !b).count(),
+            None => n,
+        };
+
         // Apply f(x) - constructive interference term
         let mut growth_terms = vec![0.0f32; n];
         for i in 0..n {
+            if is_muted(i) {
+                continue;
+            }
             for j in 0..n {
-                if i != j && interference_matrix[[i, j]] > 0.0 {
+                if i != j && !is_muted(j) && interference_matrix[[i, j]] > 0.0 {
                     // Phase alignment factor
                     let phase_alignment = (self.store.phase[j] - self.store.phase[i]).cos();
                     let constructive =
@@ -59,11 +71,14 @@ impl Medium {
                     growth_terms[i] += constructive;
                 }
             }
-            growth_terms[i] /= n as f32; // Normalize by neighbor count
+            growth_terms[i] /= n_live as f32; // Normalize by neighbor count
         }
 
         // Apply Inx - dampening term proportional to current energy
         for i in 0..n {
+            if is_muted(i) {
+                continue;
+            }
             let growth = growth_terms[i] * dt;
             let dampening = eta * self.store.energy[i] * dt;
 
@@ -84,7 +99,7 @@ impl Medium {
                 let mut coupling_count = 0;
 
                 for j in 0..n {
-                    if i != j && interference_matrix[[i, j]] > threshold {
+                    if i != j && !is_muted(j) && interference_matrix[[i, j]] > threshold {
                         phase_coupling += self.store.phase[j];
                         coupling_count += 1;
                     }
@@ -356,8 +371,28 @@ impl Medium {
             let prev_energy: Vec<f32> = self.store.energy.slice(s![..self.store.len]).to_vec();
 
             // 1. Compute coherence matrix H·H^T and eigenstructure
-            let coherence = self.coherence_matrix();
-            let eigenstructure = self.compute_eigenstructure(&coherence);
+            let mut coherence = self.coherence_matrix();
+            // Retraction: a muted row has no coherence with any row, itself
+            // included, so the eigenvector is the live rows' alone; and it has
+            // no alignment and no cluster membership.
+            let muted = self.muted_mask();
+            if let Some(ref m) = muted {
+                for (i, &is_muted) in m.iter().enumerate().take(coherence.nrows()) {
+                    if is_muted {
+                        coherence.row_mut(i).fill(0.0);
+                        coherence.column_mut(i).fill(0.0);
+                    }
+                }
+            }
+            let mut eigenstructure = self.compute_eigenstructure(&coherence);
+            if let Some(ref m) = muted {
+                for (i, a) in eigenstructure.wavefront_alignments.iter_mut().enumerate() {
+                    if m.get(i).copied().unwrap_or(false) {
+                        *a = 0.0;
+                    }
+                }
+                eigenstructure.dominant_cluster.retain(|&i| !m.get(i).copied().unwrap_or(false));
+            }
 
             // 2. Apply eigenstructure-based annealing
             self.apply_eigenstructure_annealing(&eigenstructure, temperature);
@@ -625,7 +660,13 @@ impl Medium {
         // amplification. Tier-aware (ADR-0036 Phase 2): computed per-wavefront
         // inside the loop so ShortTerm can decay below the evict threshold.
 
+        let muted = self.muted_mask();
         for i in 0..n {
+            // Retraction: a muted row is not raised, lowered, floored or
+            // re-phased by the wave.
+            if muted.as_ref().is_some_and(|m| m[i]) {
+                continue;
+            }
             let dream_energy_floor = tier_energy_floor(self.store.metadata[i].tier);
             let alignment = eigenstructure.wavefront_alignments[i].abs();
             
@@ -753,7 +794,8 @@ impl Medium {
 
         // Find wavefronts to remove
         for i in 0..self.wavefront_count() {
-            if self.store.energy[i] < threshold {
+            // Retraction: a muted row is never dissolved.
+            if self.store.energy[i] < threshold && !self.muted.contains(&self.store.metadata[i].id) {
                 to_remove.push(self.store.metadata[i].id);
             }
         }
@@ -779,6 +821,25 @@ impl Medium {
     pub fn apply_chiral_field_perturbation(&mut self, eta: f32) {
         let n = self.wavefront_count();
         if n < 2 {
+            return;
+        }
+        if let Some(muted) = self.muted_mask() {
+            // Retraction: order and mean energy over the live rows only; a
+            // muted row's phase is not moved.
+            let live: Vec<usize> = (0..n).filter(|&i| !muted[i]).collect();
+            if live.len() < 2 {
+                return;
+            }
+            let nl = live.len() as f32;
+            let sum_cos: f32 = live.iter().map(|&i| self.store.phase[i].cos()).sum();
+            let sum_sin: f32 = live.iter().map(|&i| self.store.phase[i].sin()).sum();
+            let strength = eta * (sum_cos * sum_cos + sum_sin * sum_sin).sqrt() / nl;
+            let mean_energy = live.iter().map(|&i| self.store.energy[i]).sum::<f32>() / nl;
+            for &i in &live {
+                let noise = strength * (self.store.energy[i] / mean_energy);
+                self.store.phase[i] +=
+                    noise * (self.store.frequency[i] * 7.0 + self.store.phase[i] * 13.0).sin();
+            }
             return;
         }
 

@@ -356,6 +356,24 @@ fn format_recall(results: &[RecallResult], arm: PromptArm) -> String {
                 i + 1, r.id, r.strength, r.age_hours, r.layer, r.content
             ));
         }
+        // Retraction: a retracted memory is shown, marked, with what corrects
+        // it; the entry that corrects it says so.
+        if let Some(ref m) = r.retracted {
+            out.push_str(&format!(
+                "  [RETRACTED {} by {}: {}{}]\n",
+                m.at,
+                m.by,
+                m.why,
+                match (m.corrected_by, arm.omits_ids()) {
+                    (Some(_), true) => "; the correction is the next entry".to_string(),
+                    (Some(c), false) => format!("; corrected by id={c}"),
+                    (None, _) => String::new(),
+                }
+            ));
+        }
+        if r.corrects.is_some() {
+            out.push_str("  [this entry CORRECTS a retracted memory in this list]\n");
+        }
     }
     out
 }
@@ -2232,6 +2250,36 @@ mod tests {
     const STATE_BLOCK: &str = "Current state:\n- Φ (phi, integration): 0.200\n\
                                - Consciousness level: aware\n- Memories: 7 across 2 clusters";
 
+    /// Retraction: the prompt shows a retracted memory, marked, and says
+    /// which entry corrects it; without a retraction the rendering is as it was.
+    #[test]
+    fn a_retracted_memory_is_rendered_marked_with_its_correction() {
+        let plain = format_recall(&surfaced(), PromptArm::Baseline);
+        assert!(!plain.contains("RETRACTED") && !plain.contains("CORRECTS"));
+        let wrong = surfaced().remove(0);
+        let right_id = uuid::Uuid::new_v4();
+        let rows = vec![
+            RecallResult {
+                retracted: Some(crate::retraction::Mark {
+                    at: "2026-12-04T12:00:00Z".into(),
+                    by: "the owner".into(),
+                    why: "it was false".into(),
+                    corrected_by: Some(right_id),
+                    content_unchanged: true,
+                }),
+                ..wrong.clone()
+            },
+            RecallResult { id: right_id, content: "the right one".into(), corrects: Some(wrong.id), ..wrong.clone() },
+        ];
+        for arm in [PromptArm::Baseline, PromptArm::NoIds] {
+            let text = format_recall(&rows, arm);
+            assert!(text.contains(MEM_TEXT), "the retracted memory is still shown");
+            assert!(text.contains("[RETRACTED 2026-12-04T12:00:00Z by the owner: it was false"), "{text}");
+            assert!(text.contains("CORRECTS a retracted memory"), "{text}");
+            assert_eq!(text.contains(&right_id.to_string()), arm == PromptArm::Baseline, "ids only when the arm shows ids");
+        }
+    }
+
     fn surfaced() -> Vec<RecallResult> {
         vec![RecallResult {
             id: uuid::Uuid::parse_str(MEM_ID).unwrap(),
@@ -2241,6 +2289,8 @@ mod tests {
             intuition: false,
             age_hours: 1.0,
             layer: 0,
+            retracted: None,
+            corrects: None,
             times_seen: 1,
         }]
     }

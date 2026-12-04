@@ -1342,6 +1342,19 @@ pub(crate) fn warn_if_hash_adopted(sys: &KannakaMemorySystem) {
     }
 }
 
+/// Retraction: a recalled memory that is retracted carries `retracted`
+/// (when, by whom, why, what corrects it); a row brought in because it
+/// corrects one carries `corrects`. Neither key exists otherwise, so output
+/// for a store with no retractions is unchanged.
+fn add_retraction_keys(row: &mut serde_json::Value, r: &kannaka_memory::openclaw::RecallResult) {
+    if let Some(ref m) = r.retracted {
+        row["retracted"] = m.to_json();
+    }
+    if let Some(c) = r.corrects {
+        row["corrects"] = serde_json::Value::String(c.to_string());
+    }
+}
+
 /// #1157 (B1): whether `cmd` (the command and its arguments) deletes rows
 /// and so must hold the write lock. Dry runs do not.
 fn deleting_invocation(cmd: &[String]) -> bool {
@@ -1638,6 +1651,9 @@ fn usage_lines() -> &'static [&'static str] {
         "  recall \"query\"             Recall memories (--top-k N; --remote asks a daemon, prints a JSON array)",
         "  search \"query\"             Literal text search (--limit N, --json)",
         "  forget <id>               Remove a memory",
+        "  retract <id> --by WHO --why TEXT [--corrected-by ID]   Mute a memory (a record beside the store; nothing is edited)",
+        "  retract --withdraw <id> --by WHO --why TEXT            Take a retraction back (a later record)",
+        "  retractions [--verify]    List retractions; --verify checks the chain",
         "  triage [--apply]          Prune redundant short-term memories (Ξ-preserving; dry-run default)",
         "  promote|pin|demote <id>   Set memory tier (long-term / never-evict / short-term)",
         "  research \"query\"           Search OpenAlex; --ingest stores papers into the HRM",
@@ -2145,6 +2161,7 @@ fn is_builtin_subcommand(verb: &str) -> bool {
         "init"
         // memory primitives
         | "remember" | "recall" | "search" | "forget" | "prune-prefix"
+        | "retract" | "retractions"
         | "boost" | "relate" | "triage" | "promote" | "pin" | "demote"
         | "research" | "dispatch" | "research-suggest"
         // consolidation + introspection
@@ -3454,7 +3471,7 @@ fn main() {
                             let rows: Vec<serde_json::Value> = results
                                 .iter()
                                 .map(|r| {
-                                    serde_json::json!({
+                                    let mut row = serde_json::json!({
                                         "id": r.id.to_string(),
                                         "content": r.content,
                                         "similarity": r.similarity,
@@ -3462,7 +3479,9 @@ fn main() {
                                         "age_hours": r.age_hours,
                                         "layer": r.layer,
                                         "times_seen": r.times_seen,
-                                    })
+                                    });
+                                    add_retraction_keys(&mut row, r);
+                                    row
                                 })
                                 .collect();
                             println!("{}", serde_json::Value::Array(rows));
@@ -3530,7 +3549,7 @@ fn main() {
             match sys.recall_split(&query, top_k) {
                 Ok(outcome) => {
                     let row = |r: &kannaka_memory::openclaw::RecallResult| {
-                        serde_json::json!({
+                        let mut row = serde_json::json!({
                             "id": r.id.to_string(),
                             "content": r.content,
                             "similarity": r.similarity,
@@ -3541,7 +3560,9 @@ fn main() {
                             // Without this the count is only readable by
                             // cat-ing the sidecar.
                             "times_seen": r.times_seen,
-                        })
+                        });
+                        add_retraction_keys(&mut row, r);
+                        row
                     };
                     let evidence: Vec<serde_json::Value> = outcome.evidence.iter().map(row).collect();
                     let json_results: serde_json::Value = if show_dreams {
@@ -3568,6 +3589,201 @@ fn main() {
                     process::exit(1);
                 }
             }
+        }
+        // Retraction (`kannaka_memory::retraction`): the ONLY writer of the
+        // retractions sidecar. An explicit local command; nothing arriving
+        // from the swarm, a sync, NATS or an import can reach this arm.
+        "retract" => {
+            const RETRACT_USAGE: &str = "Usage: kannaka retract <id> --by WHO --why TEXT [--corrected-by ID]\n       kannaka retract --withdraw <id> --by WHO --why TEXT\n  Appends one record to <store>.retractions.jsonl. The memory itself is not edited: it is muted\n  (stops feeding and being fed by its neighbours), stays readable at the amplitude it had, and\n  recall returns it marked. --withdraw appends a later record that ends the retraction.";
+            use kannaka_memory::retraction as rt;
+            let mut withdraw = false;
+            let (mut by, mut why, mut corrected_by): (Option<String>, Option<String>, Option<String>) =
+                (None, None, None);
+            let mut target: Option<String> = None;
+            let mut i = command_start + 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--withdraw" => {
+                        withdraw = true;
+                        i += 1;
+                    }
+                    "--by" => {
+                        by = Some(flag_value(&args, i, "--by", RETRACT_USAGE).to_string());
+                        i += 2;
+                    }
+                    "--why" => {
+                        why = Some(flag_value(&args, i, "--why", RETRACT_USAGE).to_string());
+                        i += 2;
+                    }
+                    "--corrected-by" => {
+                        corrected_by =
+                            Some(flag_value(&args, i, "--corrected-by", RETRACT_USAGE).to_string());
+                        i += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        eprintln!("retract: unknown flag: {other}\n{RETRACT_USAGE}");
+                        process::exit(2);
+                    }
+                    other => {
+                        if target.is_some() {
+                            eprintln!("retract: one memory id at a time\n{RETRACT_USAGE}");
+                            process::exit(2);
+                        }
+                        target = Some(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let (Some(target), Some(by), Some(why)) = (target, by, why) else {
+                eprintln!("retract: an id, --by and --why are all required\n{RETRACT_USAGE}");
+                process::exit(2);
+            };
+            if by.trim().is_empty() || why.trim().is_empty() {
+                eprintln!("retract: --by and --why must not be empty");
+                process::exit(2);
+            }
+            if withdraw && corrected_by.is_some() {
+                eprintln!("retract: --corrected-by does not go with --withdraw");
+                process::exit(2);
+            }
+            // A full id, or a prefix that names exactly one memory.
+            let resolve = |raw: &str| -> uuid::Uuid {
+                if let Ok(id) = uuid::Uuid::parse_str(raw) {
+                    return id;
+                }
+                let raw_l = raw.to_lowercase();
+                let hits: Vec<uuid::Uuid> = sys
+                    .engine
+                    .store
+                    .all_ids()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|id| id.to_string().starts_with(&raw_l))
+                    .collect();
+                match hits.as_slice() {
+                    [one] => *one,
+                    [] => {
+                        eprintln!("retract: no memory id starts with {raw}");
+                        process::exit(1);
+                    }
+                    many => {
+                        eprintln!("retract: {} memory ids start with {raw}; give more of it", many.len());
+                        process::exit(1);
+                    }
+                }
+            };
+            let id = resolve(&target);
+            let Some(content) = sys.engine.store.get(&id).ok().flatten().map(|m| m.content.clone())
+            else {
+                eprintln!("retract: memory not found: {id}");
+                process::exit(1);
+            };
+            let corrected = corrected_by.as_deref().map(resolve);
+            if let Some(c) = corrected {
+                if c == id {
+                    eprintln!("retract: a memory cannot correct itself");
+                    process::exit(2);
+                }
+                if sys.engine.store.get(&c).ok().flatten().is_none() {
+                    eprintln!("retract: the correcting memory is not in the store: {c}");
+                    process::exit(1);
+                }
+                if sys.engine.store.retraction_of(&c).is_some() {
+                    eprintln!("retract: the correcting memory {c} is itself retracted");
+                    process::exit(1);
+                }
+            }
+            let Some(path) = sys.engine.store.hrm_path().map(rt::sidecar_path) else {
+                eprintln!("retract: this store has no file to keep retractions beside");
+                process::exit(1);
+            };
+            let entry = rt::Entry {
+                kind: if withdraw { rt::Kind::Withdraw } else { rt::Kind::Retract },
+                id,
+                content: &content,
+                corrected_by: corrected,
+                by: by.trim(),
+                why: why.trim(),
+                at: chrono::Utc::now(),
+            };
+            match rt::append(&rt::LocalAuthority::explicit_local_command(), &path, entry) {
+                Ok(rec) => {
+                    println!("{}", serde_json::to_string(&rec).unwrap());
+                    eprintln!(
+                        "{} {id}; record appended to {}",
+                        if withdraw { "Withdrew the retraction of" } else { "Retracted (muted)" },
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("retract: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "retractions" => {
+            const RETRACTIONS_USAGE: &str = "Usage: kannaka retractions [--verify] [--file PATH]\n  Lists the retractions in force. --verify checks the chain and exits 1 if a line was removed or altered.\n  --file checks or lists another copy of the file instead of the store's own.";
+            use kannaka_memory::retraction as rt;
+            let mut verify = false;
+            let mut file: Option<PathBuf> = None;
+            let mut i = command_start + 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--verify" => {
+                        verify = true;
+                        i += 1;
+                    }
+                    "--file" => {
+                        file = Some(PathBuf::from(flag_value(&args, i, "--file", RETRACTIONS_USAGE)));
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("retractions: unknown argument: {other}\n{RETRACTIONS_USAGE}");
+                        process::exit(2);
+                    }
+                }
+            }
+            let path = match file.or_else(|| sys.engine.store.hrm_path().map(rt::sidecar_path)) {
+                Some(p) => p,
+                None => {
+                    eprintln!("retractions: this store has no file to keep retractions beside");
+                    process::exit(1);
+                }
+            };
+            let (records, report) = match rt::read(&path) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("retractions: cannot read {}: {e}", path.display());
+                    process::exit(1);
+                }
+            };
+            if verify {
+                println!("{}: {}", path.display(), report.summary());
+                process::exit(if report.ok() { 0 } else { 1 });
+            }
+            let in_force: Vec<serde_json::Value> = rt::active(&records)
+                .iter()
+                .map(|(id, a)| {
+                    let now = sys.engine.store.get(id).ok().flatten();
+                    serde_json::json!({
+                        "id": id.to_string(),
+                        "at": a.at, "by": a.by, "why": a.why,
+                        "corrected_by": a.corrected_by.map(|c| c.to_string()),
+                        "in_store": now.is_some(),
+                        "content_unchanged": now.map(|m| rt::content_hash(&m.content) == a.content_hash),
+                        "amplitude": now.map(|m| m.amplitude),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "file": path.display().to_string(),
+                    "records": records.len(),
+                    "chain": report.summary(),
+                    "in_force": in_force,
+                })
+            );
         }
         "forget" => {
             if args.len() < command_start + 2 {

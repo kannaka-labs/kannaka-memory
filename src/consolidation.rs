@@ -285,6 +285,11 @@ pub struct ConsolidationReport {
     /// conflict with her own words is something she is told, not something
     /// that quietly erases them (Kannaka's condition, 2026-12-03).
     pub said_conflicts: Vec<(Uuid, usize)>,
+    /// Retraction: for each muted row, the interference pairs it was left
+    /// out of this cycle: `(id, constructive, destructive)`. These are the
+    /// pairs it would have been in had it not been muted; none of them was
+    /// strengthened, dampened or wired.
+    pub muted_pairs: Vec<(Uuid, usize, usize)>,
     pub clusters_synced: usize,
     pub sync_order_improvement: f32,
     pub memories_transferred: usize,
@@ -478,6 +483,9 @@ impl StageClock {
 }
 
 
+/// A store search result: ids with their similarity to the query.
+type Hits = Vec<(Uuid, f32)>;
+
 impl ConsolidationEngine {
     /// Run a full 9-stage consolidation cycle on memories at the given layer range.
     ///
@@ -491,6 +499,17 @@ impl ConsolidationEngine {
         max_layer: u8,
     ) -> ConsolidationReport {
         if self.verified.mode != verified::VerifiedMode::Off {
+            if engine.store.muted_count() > 0 {
+                // Retraction: the staged copy is a plain store that does not
+                // know which rows are muted, and its rows are copied back
+                // over the live ones. Not supported together yet: run in
+                // place and say so.
+                eprintln!(
+                    "[consolidation] {} muted row(s): staged (verified) consolidation is not retraction-aware; this cycle runs in place",
+                    engine.store.muted_count()
+                );
+                return self.consolidate_in_place(engine, min_layer, max_layer);
+            }
             return self.consolidate_staged_with(engine, min_layer, max_layer, |_| {});
         }
         self.consolidate_in_place(engine, min_layer, max_layer)
@@ -517,7 +536,8 @@ impl ConsolidationEngine {
         report.memories_replayed = working_set.len();
 
         // Stage 2: DETECT � find interference patterns
-        let pairs = self.stage_detect(engine, &working_set);
+        let (pairs, muted_pairs) = self.stage_detect_reported(engine, &working_set);
+        report.muted_pairs = muted_pairs;
         clock.mark("detect");
         report.interference_pairs_found = pairs.len();
         report.constructive_pairs = pairs.iter().filter(|p| p.kind == Interference::Constructive).count();
@@ -629,10 +649,104 @@ impl ConsolidationEngine {
     /// Stage 1: Load memories in the given layer range into a working set.
     fn stage_replay(&self, engine: &ResonanceEngine, min_layer: u8, max_layer: u8) -> Vec<Uuid> {
         let all = engine.store.all_memories().unwrap_or_default();
+        // Retraction: a muted row is not in the working set, so no stage that
+        // walks the set (bundle, sync, repulsion, hallucination parents,
+        // top-K wiring, chiral perturbation, the executive mean) reads it or
+        // writes it.
         all.iter()
             .filter(|m| m.layer_depth >= min_layer && m.layer_depth <= max_layer)
+            .filter(|m| !engine.store.is_muted(&m.id))
             .map(|m| m.id)
             .collect()
+    }
+
+    // (`Hits` is the store's search result: id and similarity.)
+    /// The store's `top_k` nearest live rows to `query`. With nothing muted
+    /// this is `store.search`. Otherwise it asks for enough extra rows to
+    /// drop the muted ones, so a muted row never takes a neighbour slot. The
+    /// second value is the muted rows that sat inside the first `top_k`.
+    fn search_live(
+        engine: &ResonanceEngine,
+        query: &[f32],
+        top_k: usize,
+    ) -> Result<(Hits, Hits), crate::store::StoreError> {
+        let muted_n = engine.store.muted_count();
+        if muted_n == 0 {
+            return engine.store.search(query, top_k).map(|n| (n, Vec::new()));
+        }
+        let raw = engine.store.search(query, top_k + muted_n)?;
+        let mut live = Vec::with_capacity(top_k);
+        let mut displaced = Vec::new();
+        for (i, (id, sim)) in raw.into_iter().enumerate() {
+            if engine.store.is_muted(&id) {
+                if i < top_k {
+                    displaced.push((id, sim));
+                }
+            } else if live.len() < top_k {
+                live.push((id, sim));
+            }
+        }
+        Ok((live, displaced))
+    }
+
+    /// How two rows interfere, from each one's (phase, frequency, low
+    /// amplitude); `None` is the neutral band.
+    fn classify_interference(&self, a: (f32, f32, bool), b: (f32, f32, bool)) -> Option<Interference> {
+        let (phase_a, freq_a, low_amp_a) = a;
+        let (phase_b, freq_b, low_amp_b) = b;
+        // Frequency-band gating: memories with very different natural frequencies
+        // cannot constructively interfere — classify as destructive.
+        let freq_ratio = if freq_a > freq_b { freq_a / freq_b.max(1e-6) } else { freq_b / freq_a.max(1e-6) };
+        // Frequency-band gating with amplitude check: only apply to low-amplitude
+        // memories to avoid destroying legitimate high-amplitude signals in different
+        // frequency bands (e.g., emotion memories at freq=1.5).
+        let low_amp = low_amp_a || low_amp_b;
+        let frequency_mismatch = freq_ratio > 3.0 && low_amp;
+
+        let phase_diff = (phase_a - phase_b).abs();
+        let phase_diff = phase_diff % (2.0 * PI);
+        let phase_diff = if phase_diff > PI { 2.0 * PI - phase_diff } else { phase_diff };
+
+        // ADR-0037: under the belief substrate the field is deliberately
+        // phase-scattered (order ~1.0 → ~0.13), so with the default π/2
+        // threshold (Constructive <π/2, Destructive >π/2, NO gap) a huge
+        // fraction of similar pairs flips to Destructive and the field is
+        // mass-ghosted. Open a real NEUTRAL band by lowering the threshold
+        // to π/3 (Constructive <π/3, Destructive >2π/3, neutral between)
+        // so only strongly-opposed pairs are pruned. Default path keeps π/2
+        // (byte-identical).
+        let align_thresh = if crate::medium::chiral::belief_phase_enabled() {
+            self.phase_alignment_threshold.min(std::f32::consts::FRAC_PI_3)
+        } else {
+            self.phase_alignment_threshold
+        };
+        if frequency_mismatch {
+            Some(Interference::Destructive) // different frequency bands can't sync
+        } else if phase_diff < align_thresh {
+            Some(Interference::Constructive)
+        } else if phase_diff > PI - align_thresh {
+            Some(Interference::Destructive)
+        } else {
+            None // neutral
+        }
+    }
+
+    /// Stage 2 with the retraction report: the pairs among live rows, and for
+    /// each muted row the pairs it was left out of `(id, constructive,
+    /// destructive)`. A muted row is in no returned pair, so nothing
+    /// downstream (strengthen, prune, wire, relax) acts on it or because of
+    /// it. The counted pairs are the ones the unmuted detection would have
+    /// produced: a pair is found from either end's nearest neighbours.
+    fn stage_detect_reported(
+        &self,
+        engine: &ResonanceEngine,
+        working_set: &[Uuid],
+    ) -> (Vec<InterferencePair>, Vec<(Uuid, usize, usize)>) {
+        self.stage_detect_inner(engine, working_set)
+    }
+
+    fn stage_detect(&self, engine: &ResonanceEngine, working_set: &[Uuid]) -> Vec<InterferencePair> {
+        self.stage_detect_inner(engine, working_set).0
     }
 
     /// Stage 2: Detect interference patterns between memory pairs.
@@ -640,8 +754,54 @@ impl ConsolidationEngine {
     /// Uses brute-force neighbor search. In HRM, associations are emergent from interference, not indexed.
     /// brute-force O(n�). Each memory queries its K nearest neighbors, then
     /// checks phase alignment to classify as constructive or destructive.
-    fn stage_detect(&self, engine: &ResonanceEngine, working_set: &[Uuid]) -> Vec<InterferencePair> {
-        use std::collections::HashSet;
+    ///
+    /// The second value is, per muted row (retraction), the constructive and
+    /// destructive pairs it would have been in and was left out of. It is
+    /// gathered in the same pass: the muted rows a live row's search turned
+    /// up, plus one search from each muted row's own end. Empty when nothing
+    /// is muted.
+    fn stage_detect_inner(
+        &self,
+        engine: &ResonanceEngine,
+        working_set: &[Uuid],
+    ) -> (Vec<InterferencePair>, Vec<(Uuid, usize, usize)>) {
+        use std::collections::{BTreeMap, HashSet};
+
+        let any_muted = engine.store.muted_count() > 0;
+        let mut muted_counts: BTreeMap<Uuid, (usize, usize)> = BTreeMap::new();
+        let mut muted_seen: HashSet<(Uuid, Uuid)> = HashSet::new();
+        if any_muted {
+            for id in engine.store.all_ids().unwrap_or_default() {
+                if engine.store.is_muted(&id) {
+                    muted_counts.insert(id, (0, 0));
+                }
+            }
+        }
+        // One would-be pair with a muted row on at least one side.
+        let mut count_muted_pair =
+            |a: Uuid, sa: (f32, f32, bool), b: Uuid, sim: f32, counts: &mut BTreeMap<Uuid, (usize, usize)>| {
+                if a == b || sim <= self.interference_threshold {
+                    return;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if !muted_seen.insert(key) {
+                    return;
+                }
+                let Some(sb) =
+                    engine.store.get(&b).ok().flatten().map(|m| (m.phase, m.frequency, m.amplitude < 0.3))
+                else {
+                    return;
+                };
+                let Some(kind) = self.classify_interference(sa, sb) else { return };
+                for id in [a, b] {
+                    if let Some(c) = counts.get_mut(&id) {
+                        match kind {
+                            Interference::Constructive => c.0 += 1,
+                            Interference::Destructive => c.1 += 1,
+                        }
+                    }
+                }
+            };
 
         // Number of nearest neighbors to query per memory.
         // Higher = more thorough but slower. 32 catches most interference pairs.
@@ -649,7 +809,28 @@ impl ConsolidationEngine {
         // the top hit (similarity=1.0); the self-result is filtered below.
         let k_neighbors: usize = 32.min(working_set.len().saturating_sub(1));
         if k_neighbors == 0 {
-            return Vec::new();
+            return (Vec::new(), muted_counts.into_iter().map(|(id, (c, d))| (id, c, d)).collect());
+        }
+        if any_muted {
+            // From each muted row's own end, with the neighbour count the
+            // detection would have used had these rows been in the set.
+            let k = 32.min((working_set.len() + muted_counts.len()).saturating_sub(1));
+            let rows: Vec<Uuid> = muted_counts.keys().copied().collect();
+            for id in rows {
+                let Some((vec, sa)) = engine
+                    .store
+                    .get(&id)
+                    .ok()
+                    .flatten()
+                    .map(|m| (m.vector.clone(), (m.phase, m.frequency, m.amplitude < 0.3)))
+                else {
+                    continue;
+                };
+                let Ok(neighbors) = engine.store.search(&vec, k + 1) else { continue };
+                for (nid, sim) in neighbors {
+                    count_muted_pair(id, sa, nid, sim, &mut muted_counts);
+                }
+            }
         }
 
         let mut pairs = Vec::new();
@@ -665,8 +846,14 @@ impl ConsolidationEngine {
 
             // Internal search for dream consolidation � raw similarity without observation.
             // Dreams should NOT count as attention (observation would amplify during annealing).
-            let neighbors = match engine.store.search(&vec_a, k_neighbors + 1) {
-                Ok(n) => n,
+            let neighbors = match Self::search_live(engine, &vec_a, k_neighbors + 1) {
+                Ok((n, displaced)) => {
+                    // Muted rows that sat in this live row's nearest neighbours.
+                    for (nid, sim) in displaced {
+                        count_muted_pair(id, (phase_a, freq_a, low_amp_a), nid, sim, &mut muted_counts);
+                    }
+                    n
+                }
                 Err(_) => continue,
             };
 
@@ -691,39 +878,10 @@ impl ConsolidationEngine {
                     None => continue,
                 };
 
-                // Frequency-band gating: memories with very different natural frequencies
-                // cannot constructively interfere — classify as destructive.
-                let freq_ratio = if freq_a > freq_b { freq_a / freq_b.max(1e-6) } else { freq_b / freq_a.max(1e-6) };
-                // Frequency-band gating with amplitude check: only apply to low-amplitude
-                // memories to avoid destroying legitimate high-amplitude signals in different
-                // frequency bands (e.g., emotion memories at freq=1.5).
-                let low_amp = low_amp_a || low_amp_b;
-                let frequency_mismatch = freq_ratio > 3.0 && low_amp;
-
-                let phase_diff = (phase_a - phase_b).abs();
-                let phase_diff = phase_diff % (2.0 * PI);
-                let phase_diff = if phase_diff > PI { 2.0 * PI - phase_diff } else { phase_diff };
-
-                // ADR-0037: under the belief substrate the field is deliberately
-                // phase-scattered (order ~1.0 → ~0.13), so with the default π/2
-                // threshold (Constructive <π/2, Destructive >π/2, NO gap) a huge
-                // fraction of similar pairs flips to Destructive and the field is
-                // mass-ghosted. Open a real NEUTRAL band by lowering the threshold
-                // to π/3 (Constructive <π/3, Destructive >2π/3, neutral between)
-                // so only strongly-opposed pairs are pruned. Default path keeps π/2
-                // (byte-identical).
-                let align_thresh = if crate::medium::chiral::belief_phase_enabled() {
-                    self.phase_alignment_threshold.min(std::f32::consts::FRAC_PI_3)
-                } else {
-                    self.phase_alignment_threshold
-                };
-                let kind = if frequency_mismatch {
-                    Interference::Destructive // different frequency bands can't sync
-                } else if phase_diff < align_thresh {
-                    Interference::Constructive
-                } else if phase_diff > PI - align_thresh {
-                    Interference::Destructive
-                } else {
+                let Some(kind) = self.classify_interference(
+                    (phase_a, freq_a, low_amp_a),
+                    (phase_b, freq_b, low_amp_b),
+                ) else {
                     continue; // neutral
                 };
 
@@ -735,7 +893,7 @@ impl ConsolidationEngine {
                 });
             }
         }
-        pairs
+        (pairs, muted_counts.into_iter().map(|(id, (c, d))| (id, c, d)).collect())
     }
 
     /// Stage 3: Bundle memories at each layer into summary vectors at the next layer.
@@ -856,6 +1014,11 @@ impl ConsolidationEngine {
         
         // Identify bridge nodes: memories connected to 3+ different clusters
         for memory in &all_memories {
+            // Retraction: a muted row earns no bridge bonus. (Clusters hold
+            // no muted row, so a link to one counts toward no one's bonus.)
+            if engine.store.is_muted(&memory.id) {
+                continue;
+            }
             let mut connected_clusters = HashSet::new();
             
             // Add memory's own cluster
@@ -1404,6 +1567,10 @@ impl ConsolidationEngine {
         if self.noise_floor > 0.0 {
             let ids = engine.store.all_ids().unwrap_or_default();
             for id in &ids {
+                // Retraction: a muted row is never ghosted.
+                if engine.store.is_muted(id) {
+                    continue;
+                }
                 if let Some(mem) = engine.store.get_mut(id).ok().flatten() {
                     if mem.amplitude > 0.0
                         && mem.amplitude < self.noise_floor
@@ -1484,6 +1651,9 @@ impl ConsolidationEngine {
                                 && m.tier != crate::medium::types::Tier::Pinned
                                 && m.retrieval_count < promote_hits
                                 && m.content.starts_with(prefix.as_str())
+                                // Retraction: a muted row is never ghosted, and
+                                // takes no place under a cap.
+                                && !engine.store.is_muted(&m.id)
                         })
                         .map(|m| {
                             let age_days =
@@ -1564,6 +1734,9 @@ impl ConsolidationEngine {
             }
             if mem.tier == crate::medium::types::Tier::Pinned {
                 continue; // explicit retention
+            }
+            if engine.store.is_muted(&mem.id) {
+                continue; // retraction: a muted row is never reclaimed
             }
             // Consolidation summaries are structural, not user memories.
             if mem.content.starts_with("__consolidation") || mem.content.starts_with("__summary") {
@@ -1831,6 +2004,7 @@ impl ConsolidationEngine {
                     let all = engine.store.all_memories().unwrap_or_default();
                     all.iter()
                         .filter(|m| !m.hallucinated && m.amplitude > 0.01)
+                        .filter(|m| !engine.store.is_muted(&m.id)) // retraction
                         .take(30)
                         .any(|m| cosine_similarity(&hv, &m.vector).abs() > 0.1)
                 } else {
@@ -1970,6 +2144,7 @@ impl ConsolidationEngine {
                 let all = engine.store.all_memories().unwrap_or_default();
                 all.iter()
                     .filter(|m| !m.hallucinated && m.amplitude > 0.01)
+                    .filter(|m| !engine.store.is_muted(&m.id)) // retraction
                     .take(30)
                     .any(|m| cosine_similarity(&hv, &m.vector).abs() > 0.1)
             } else {
@@ -2051,7 +2226,14 @@ impl ConsolidationEngine {
         }
         
         // Wire Fano-related memories (geometric structural connections)
-        let all_memories = engine.store.all_memories().unwrap_or_default();
+        // Retraction: no link is wired to or from a muted row.
+        let all_memories: Vec<&crate::memory::HyperMemory> = engine
+            .store
+            .all_memories()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !engine.store.is_muted(&m.id))
+            .collect();
         
         // Collect pairs for Fano-related linking (store IDs and necessary data to avoid borrowing issues)
         let mut fano_pairs = Vec::new();
@@ -2144,8 +2326,9 @@ impl ConsolidationEngine {
             };
 
             // Search wider to find both local and cross-cluster neighbors
-            let neighbors = match engine.store.search(&vec, (k_local + k_bridge) * 2 + 1) {
-                Ok(n) => n,
+            // Retraction: live neighbours only; a muted row takes no slot.
+            let neighbors = match Self::search_live(engine, &vec, (k_local + k_bridge) * 2 + 1) {
+                Ok((n, _)) => n,
                 Err(_) => continue,
             };
 
@@ -4630,6 +4813,88 @@ mod tests {
         assert_eq!(conflicts, vec![(said, 2)]);
         // Control: the same label on something she did not say is dampened.
         assert!(engine.store.get(&heard).unwrap().unwrap().amplitude < 1.0);
+    }
+
+    fn set_muted(engine: &mut ResonanceEngine, id: Uuid, muted: bool) {
+        engine.store.as_any_mut().downcast_mut::<TestMedium>().unwrap().set_muted(id, muted);
+    }
+
+    /// Retraction: a full particle cycle neither moves a muted row nor acts
+    /// on anything because of it, reports the pairs it was left out of, and
+    /// goes back to normal when the mute is lifted.
+    #[test]
+    fn a_muted_row_is_outside_every_particle_stage_and_returns_when_unmuted() {
+        let build = || {
+            let mut engine = make_engine();
+            // Near-identical texts so they are each other's neighbours.
+            let a = insert_with_phase_and_layer(&mut engine, "the holographic field keeps every fragment everywhere", 0.0, 0);
+            let b = insert_with_phase_and_layer(&mut engine, "the holographic field keeps every fragment everywhere too", 0.05, 0);
+            let c = insert_with_phase_and_layer(&mut engine, "the holographic field keeps every fragment everywhere also", 3.1, 0);
+            let d = insert_with_phase_and_layer(&mut engine, "a heron stands in the shallows at dusk", 1.0, 0);
+            for id in [a, b, c, d] {
+                engine.store.get_mut(&id).ok().flatten().unwrap().amplitude = 0.6;
+            }
+            (engine, [a, b, c, d])
+        };
+        let eng = ConsolidationEngine::default();
+        let snap = |e: &ResonanceEngine, id: &Uuid| {
+            let m = e.store.get(id).unwrap().unwrap();
+            (m.amplitude.to_bits(), m.phase.to_bits(), m.vector.clone(), m.connections.len(), m.layer_depth)
+        };
+
+        // Control: `a` takes part (it is in pairs, and something about it moves).
+        let (mut control, [ca, _, _, _]) = build();
+        let before_c = snap(&control, &ca);
+        let creport = eng.consolidate_in_place(&mut control, 0, 2);
+        assert!(creport.interference_pairs_found > 0, "fixture: there must be pairs");
+        assert!(creport.muted_pairs.is_empty());
+        assert_ne!(snap(&control, &ca), before_c, "control: the row is moved or wired by the cycle");
+
+        // Muted: `a` is exactly as it was, and is in no pair.
+        let (mut engine, [a, b, c, _]) = build();
+        set_muted(&mut engine, a, true);
+        let before = snap(&engine, &a);
+        let working = eng.stage_replay(&engine, 0, 2);
+        assert!(!working.contains(&a), "a muted row is not in the working set");
+        let (pairs, muted_pairs) = eng.stage_detect_reported(&engine, &working);
+        assert!(pairs.iter().all(|p| p.id_a != a && p.id_b != a), "a muted row is in no pair");
+        let (_, cons, des) = muted_pairs.iter().copied().find(|(id, _, _)| *id == a).expect("reported");
+        assert!(cons + des > 0, "the pairs it was left out of are counted: {muted_pairs:?}");
+        let report = eng.consolidate_in_place(&mut engine, 0, 2);
+        assert_eq!(snap(&engine, &a), before, "amplitude, phase, vector, links and layer all held");
+        assert!(engine.store.get(&a).unwrap().is_some(), "never removed");
+        assert_eq!(report.muted_pairs.iter().filter(|(id, _, _)| *id == a).count(), 1);
+        // No live row was linked to it.
+        for id in [b, c] {
+            let m = engine.store.get(&id).unwrap().unwrap();
+            assert!(m.connections.iter().all(|l| l.target_id != a), "no link is wired to a muted row");
+        }
+
+        // A muted ghost is not reclaimed, and a muted weak row is not ghosted.
+        let (mut engine, [a, _, _, d]) = build();
+        {
+            let m = engine.store.get_mut(&a).ok().flatten().unwrap();
+            m.amplitude = 0.0;
+            m.created_at = Utc::now() - Duration::days(90);
+            m.updated_at = Some(Utc::now() - Duration::days(60));
+        }
+        engine.store.get_mut(&d).ok().flatten().unwrap().amplitude = 0.01;
+        set_muted(&mut engine, a, true);
+        set_muted(&mut engine, d, true);
+        let noisy = ConsolidationEngine { noise_floor: 0.05, ..ConsolidationEngine::default() };
+        noisy.consolidate_in_place(&mut engine, 0, 2);
+        assert!(engine.store.get(&a).unwrap().is_some(), "a muted ghost is not compacted away");
+        assert_eq!(engine.store.get(&d).unwrap().unwrap().amplitude, 0.01, "a muted row is not ghosted by the noise floor");
+
+        // Unmuted again: it is back in the working set and in pairs.
+        let (mut engine, [a, _, _, _]) = build();
+        set_muted(&mut engine, a, true);
+        set_muted(&mut engine, a, false);
+        let working = eng.stage_replay(&engine, 0, 2);
+        assert!(working.contains(&a));
+        let (pairs, muted_pairs) = eng.stage_detect_reported(&engine, &working);
+        assert!(muted_pairs.is_empty());
+        assert!(pairs.iter().any(|p| p.id_a == a || p.id_b == a), "withdrawn: it interferes again");
     }
 
     #[test]

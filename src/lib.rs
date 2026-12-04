@@ -144,6 +144,9 @@ pub mod dispatch;
 // statements, bounded replay protection, node key at rest. Identity/
 // attribution/integrity only — no absorb/trust/enrollment behaviour here.
 pub mod provenance;
+/// Retractions: corrections as separate, chained records; a retracted
+/// memory is muted, never edited or lowered.
+pub mod retraction;
 
 // KAX Compute District (kannaka-labs/kax-computer) wake/grant envelope contract:
 // Python-identical canonical JSON + Ed25519 signing, pinned by golden vectors.

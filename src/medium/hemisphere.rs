@@ -295,6 +295,10 @@ pub struct Hemisphere {
     pub dims: usize,
     /// Active wavefront count (tensor capacity may be larger for amortized growth)
     pub(crate) len: usize,
+    /// Rows muted by a retraction (`crate::retraction`). Set by the store from
+    /// the retractions sidecar; never saved. Empty unless something is
+    /// retracted, and every gate below is then a no-op.
+    pub(crate) muted: crate::retraction::MutedRows,
 }
 
 impl Hemisphere {
@@ -311,12 +315,18 @@ impl Hemisphere {
             id_to_index: HashMap::new(),
             dims,
             len: 0,
+            muted: Default::default(),
         }
     }
 
     /// Number of active wavefronts in this hemisphere.
     pub fn count(&self) -> usize {
         self.len
+    }
+
+    /// Which active rows are muted by a retraction; `None` when none are.
+    pub(crate) fn muted_mask(&self) -> Option<Vec<bool>> {
+        crate::retraction::mask(&self.muted, self.metadata.iter().take(self.len).map(|m| &m.id))
     }
 
     /// Shrink tensors to exactly fit active wavefronts.
@@ -657,13 +667,22 @@ impl Hemisphere {
 
         let n = self.count();
         let threshold = 0.5;
+        // Retraction: a muted row neither feeds nor is fed, and is not
+        // counted in the field size the growth is averaged over.
+        let muted = self.muted_mask();
+        let is_muted = |i: usize| muted.as_ref().is_some_and(|m| m[i]);
+        let n_live = match &muted {
+            Some(m) => m.iter().filter(|&&b| !b).count(),
+            None => n,
+        };
 
         // Compute pairwise dot products for interference
         let mut growth_terms = vec![0.0f32; n];
         for i in 0..n {
+            if is_muted(i) { continue; }
             let wi = self.wavefronts.row(i);
             for j in 0..n {
-                if i == j { continue; }
+                if i == j || is_muted(j) { continue; }
                 let wj = self.wavefronts.row(j);
                 let dot = wi.dot(&wj);
                 if dot > threshold {
@@ -671,7 +690,7 @@ impl Hemisphere {
                     growth_terms[i] += dot * phase_alignment * self.energy[j];
                 }
             }
-            growth_terms[i] /= n as f32;
+            growth_terms[i] /= n_live as f32;
         }
 
         let eta = match self.hand {
@@ -680,6 +699,7 @@ impl Hemisphere {
         };
 
         for i in 0..n {
+            if is_muted(i) { continue; } // held at the amplitude and phase it had
             let growth = growth_terms[i] * dt;
             let dampening = eta * self.energy[i] * dt;
             self.energy[i] = (self.energy[i] + growth - dampening).max(0.01);
@@ -689,7 +709,7 @@ impl Hemisphere {
                 let mut phase_target = 0.0f32;
                 let mut count = 0;
                 for j in 0..n {
-                    if i != j {
+                    if i != j && !is_muted(j) {
                         let dot = self.wavefronts.row(i).dot(&self.wavefronts.row(j));
                         if dot > threshold {
                             phase_target += self.phase[j];
@@ -744,7 +764,18 @@ impl Hemisphere {
 
             // 1. Compute coherence matrix and eigenstructure
             let coherence = self.coherence_matrix();
-            let eigenstructure = self.compute_eigenstructure(&coherence);
+            let mut eigenstructure = self.compute_eigenstructure(&coherence);
+            // Retraction: `coherence_matrix` gave muted rows no coherence
+            // with anything, so they had no part in the eigenvector. State
+            // that outright: no alignment, no cluster membership.
+            if let Some(m) = self.muted_mask() {
+                for (i, a) in eigenstructure.wavefront_alignments.iter_mut().enumerate() {
+                    if m.get(i).copied().unwrap_or(false) {
+                        *a = 0.0;
+                    }
+                }
+                eigenstructure.dominant_cluster.retain(|&i| !m.get(i).copied().unwrap_or(false));
+            }
 
             // 2. Apply eigenstructure-based annealing
             self.apply_eigenstructure_annealing(&eigenstructure, temperature);
@@ -833,16 +864,26 @@ impl Hemisphere {
         // changes; stored vectors and recall (cosine×energy) are untouched.
         // Gated to the belief substrate so the default path is byte-identical.
         let centered = crate::medium::chiral::belief_phase_enabled();
+        // Retraction: a muted row has zero coherence with every row, itself
+        // included, and is left out of the mean the others are centred on.
+        // The eigenvector is then the one the live rows alone would produce.
+        let muted = self.muted_mask();
+        let is_muted = |i: usize| muted.as_ref().is_some_and(|m| m[i]);
         let mean: Vec<f32> = if centered && n > 0 {
             let dim = self.wavefronts.ncols();
             let mut m = vec![0.0f32; dim];
+            let mut live = 0usize;
             for i in 0..n {
+                if is_muted(i) {
+                    continue;
+                }
+                live += 1;
                 for (mm, &v) in m.iter_mut().zip(self.wavefronts.row(i).iter()) {
                     *mm += v;
                 }
             }
             for mm in m.iter_mut() {
-                *mm /= n as f32;
+                *mm /= live.max(1) as f32;
             }
             m
         } else {
@@ -851,6 +892,9 @@ impl Hemisphere {
 
         for i in 0..n {
             for j in 0..n {
+                if is_muted(i) || is_muted(j) {
+                    continue; // stays 0.0, diagonal included
+                }
                 if i != j {
                     let vec_i = self.wavefronts.row(i);
                     let vec_j = self.wavefronts.row(j);
@@ -954,7 +998,13 @@ impl Hemisphere {
         // Energy floor: bias voltage -- resting potential for amplification
         let dream_energy_floor = 0.3;
 
+        let muted = self.muted_mask();
         for i in 0..n {
+            // Retraction: a muted row is not raised, lowered, floored or
+            // re-phased by the wave. It keeps the amplitude and phase it had.
+            if muted.as_ref().is_some_and(|m| m[i]) {
+                continue;
+            }
             let alignment = eigenstructure.wavefront_alignments[i].abs();
 
             if alignment > 0.1 && dominant_eigenvalue > 0.1 {
@@ -1060,8 +1110,9 @@ impl Hemisphere {
 
     /// Prune wavefronts with energy below threshold (forgetting during dreams).
     fn prune_low_energy_wavefronts(&mut self, threshold: f32) -> usize {
+        // Retraction: a muted row is never dissolved.
         let to_remove: Vec<Uuid> = (0..self.count())
-            .filter(|&i| self.energy[i] < threshold)
+            .filter(|&i| self.energy[i] < threshold && !self.muted.contains(&self.metadata[i].id))
             .map(|i| self.metadata[i].id)
             .collect();
 
@@ -1079,6 +1130,24 @@ impl Hemisphere {
     pub fn apply_chiral_field_perturbation(&mut self, eta: f32) {
         let n = self.count();
         if n < 2 { return; }
+        if let Some(muted) = self.muted_mask() {
+            // Retraction: the order parameter and the mean energy are taken
+            // over the live rows only, and a muted row's phase is not moved.
+            let live: Vec<usize> = (0..n).filter(|&i| !muted[i]).collect();
+            if live.len() < 2 { return; }
+            let nl = live.len() as f32;
+            let sum_cos: f32 = live.iter().map(|&i| self.phase[i].cos()).sum();
+            let sum_sin: f32 = live.iter().map(|&i| self.phase[i].sin()).sum();
+            let order = (sum_cos * sum_cos + sum_sin * sum_sin).sqrt() / nl;
+            let strength = eta * order;
+            let mean_energy = live.iter().map(|&i| self.energy[i]).sum::<f32>() / nl;
+            if mean_energy < 1e-8 { return; }
+            for &i in &live {
+                let noise = strength * (self.energy[i] / mean_energy);
+                self.phase[i] += noise * (self.frequency[i] * 7.0 + self.phase[i] * 13.0).sin();
+            }
+            return;
+        }
 
         let sum_cos: f32 = (0..n).map(|i| self.phase[i].cos()).sum();
         let sum_sin: f32 = (0..n).map(|i| self.phase[i].sin()).sum();

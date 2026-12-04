@@ -1078,6 +1078,7 @@ impl ChiralMedium {
             id_to_index,
             dims,
             len,
+            muted: Default::default(),
         })
     }
 
@@ -1377,6 +1378,7 @@ impl ChiralMedium {
             id_to_index,
             dims,
             len,
+            muted: Default::default(),
         })
     }
 }

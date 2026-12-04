@@ -155,6 +155,7 @@ fn synth_hemisphere(
         id_to_index,
         dims,
         len: n,
+        muted: Default::default(),
     }
 }
 
@@ -240,8 +241,11 @@ fn sorted_ids(map: &HashMap<Uuid, Uuid>) -> Vec<(Uuid, Uuid)> {
 fn assert_same_hemisphere(a: &Hemisphere, b: &Hemisphere, ctx: &str) {
     // Destructured in full so a field added to `Hemisphere` fails to compile
     // here until it is compared.
-    let Hemisphere { hand, wavefronts, energy, frequency, phase, timestamps, metadata, id_to_index, dims, len } =
+    let Hemisphere { hand, wavefronts, energy, frequency, phase, timestamps, metadata, id_to_index, dims, len, muted } =
         a;
+    // Retraction: derived from the sidecar, not from the file; both loaders
+    // must install the same set.
+    assert_eq!(**muted, *b.muted, "{ctx}: muted rows");
     assert_eq!(*hand, b.hand, "{ctx}: hand");
     assert_eq!((*dims, *len), (b.dims, b.len), "{ctx}: dims/len");
     assert_same_tensor(wavefronts, &b.wavefronts, ctx);
@@ -292,7 +296,8 @@ fn same_or_in_window(a: i64, b: i64, window: (i64, i64)) -> bool {
 }
 
 fn assert_same_flat(a: &Medium, b: &Medium, window: (i64, i64), ctx: &str) {
-    let Medium { store, audio_codebook, visual_codebook, total_energy_added, total_energy_dampened } = a;
+    let Medium { store, audio_codebook, visual_codebook, total_energy_added, total_energy_dampened, muted } = a;
+    assert_eq!(**muted, *b.muted, "{ctx}: flat muted rows");
     assert_eq!((store.len, store.dims), (b.store.len, b.store.dims), "{ctx}: flat len/dims");
     // Capacity is part of the comparison: the whole tensor, spare rows too.
     assert_same_tensor(flat_rows(store), flat_rows(&b.store), &format!("{ctx}: flat"));
@@ -355,7 +360,14 @@ fn assert_same_store(a: &HrmStore, b: &HrmStore, window: (i64, i64), ctx: &str) 
         new_ids,
         deleted,
         merge_carriers,
+        retractions,
+        retractions_stamp: _,
+        retractions_chain_ok,
+        muted,
     } = a;
+    assert_eq!(retractions.keys().collect::<Vec<_>>(), b.retractions.keys().collect::<Vec<_>>(), "{ctx}: retractions");
+    assert_eq!(*retractions_chain_ok, b.retractions_chain_ok, "{ctx}: retraction chain state");
+    assert_eq!(**muted, *b.muted, "{ctx}: store muted rows");
     assert_eq!(chiral.is_some(), b.chiral.is_some(), "{ctx}: chiral present");
     if let (Some(x), Some(y)) = (chiral.as_ref(), b.chiral.as_ref()) {
         assert_same_chiral(x, y, ctx);
@@ -695,6 +707,10 @@ fn the_bulk_flat_fill_matches_the_row_wise_one_on_a_live_store() {
         new_ids: Vec::new(),
         deleted: Vec::new(),
         merge_carriers: HashMap::new(),
+        retractions: Default::default(),
+        retractions_stamp: None,
+        retractions_chain_ok: true,
+        muted: Default::default(),
     };
 
     // (rows appended, flat rows removed first, expected capacity after)
