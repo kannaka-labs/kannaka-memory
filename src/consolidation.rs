@@ -99,6 +99,33 @@ pub(crate) fn parse_min_age_days(raw: Option<&str>) -> f64 {
 
 /// Age of a memory in days. Negative clock skew is clamped to zero rather than
 /// making a future-stamped memory instantly established.
+/// For each `i` in `0..n`, the `(j, sim)` with `j != i`, `keep(i, j)` and
+/// `sim(i, j) > threshold`, in ascending `j`: exactly the terms the Kuramoto
+/// loops in `stage_sync` visit, in the order they visit them, so summing over
+/// a row gives the same float as recomputing. `sim` and `keep` must be
+/// symmetric; each pair is evaluated once.
+fn neighbour_sims(
+    n: usize,
+    threshold: f32,
+    keep: impl Fn(usize, usize) -> bool,
+    sim: impl Fn(usize, usize) -> f32,
+) -> Vec<Vec<(usize, f32)>> {
+    let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if !keep(i, j) {
+                continue;
+            }
+            let s = sim(i, j);
+            if s > threshold {
+                rows[i].push((j, s));
+                rows[j].push((i, s));
+            }
+        }
+    }
+    rows
+}
+
 pub(crate) fn age_days(created_at: chrono::DateTime<chrono::Utc>) -> f64 {
     let secs = (chrono::Utc::now() - created_at).num_seconds();
     if secs <= 0 { 0.0 } else { secs as f64 / 86_400.0 }
@@ -878,6 +905,15 @@ impl ConsolidationEngine {
                 
             let initial_order = self.compute_category_order_parameter(&cat_mems);
             
+            // The coupling weights are the vectors' similarities, and the
+            // vectors do not move during the steps: compute them once. They
+            // used to be recomputed for every pair on every step (steps x n^2
+            // cosines over the full dimension), which at ~2,500 memories took
+            // 40 minutes and pushed prime's dream past its nightly limit.
+            let coupled = neighbour_sims(cat_mems.len(), self.kuramoto.coupling_threshold, |_, _| true, |i, j| {
+                cosine_similarity(&cat_mems[i].vector, &cat_mems[j].vector)
+            });
+
             // Within-category synchronization with strong coupling
             for _ in 0..steps {
                 let phases: Vec<f32> = cat_mems.iter().map(|m| m.phase).collect();
@@ -885,14 +921,9 @@ impl ConsolidationEngine {
                 
                 for i in 0..cat_mems.len() {
                     let mut phase_sum = 0.0f32;
-                    for j in 0..cat_mems.len() {
-                        if i != j {
-                            // Weight by semantic similarity within category
-                            let sim = cosine_similarity(&cat_mems[i].vector, &cat_mems[j].vector);
-                            if sim > self.kuramoto.coupling_threshold {
-                                phase_sum += sim * (phases[j] - phases[i]).sin();
-                            }
-                        }
+                    // Weight by semantic similarity within category
+                    for &(j, sim) in &coupled[i] {
+                        phase_sum += sim * (phases[j] - phases[i]).sin();
                     }
                     
                     // Kuramoto dynamics: ??? = ?? + (K/N)Ssin(?? - ??)
@@ -942,31 +973,34 @@ impl ConsolidationEngine {
                 .filter_map(|id| engine.store.get(id).ok().flatten().cloned().map(|mem| (*id, mem)))
                 .collect();
                 
+            // Same once-only similarities for the cross-category pass.
+            let frequency_band = |f: f32| -> u8 {
+                match f {
+                    f if (1.8..=2.4).contains(&f) => 0,
+                    f if (1.3..1.8).contains(&f) => 1,
+                    f if (1.0..1.3).contains(&f) => 2,
+                    f if (0.8..1.0).contains(&f) => 3,
+                    _ => 4,
+                }
+            };
+            let bands: Vec<u8> = all_updated_mems.iter().map(|(_, m)| frequency_band(m.frequency)).collect();
+            let cross_coupled = neighbour_sims(
+                all_updated_mems.len(),
+                self.kuramoto.coupling_threshold * 0.5, // lower threshold for cross-category
+                |i, j| bands[i] != bands[j],
+                |i, j| cosine_similarity(&all_updated_mems[i].1.vector, &all_updated_mems[j].1.vector),
+            );
+
             // Light cross-category coupling to maintain coherent but distinct clusters
             for _ in 0..5 {  // Fewer steps for cross-category
                 let phases: Vec<f32> = all_updated_mems.iter().map(|(_, m)| m.phase).collect();
-                let cats: Vec<String> = all_updated_mems.iter().map(|(_, m)| {
-                    match m.frequency {
-                        f if (1.8..=2.4).contains(&f) => "experience",
-                        f if (1.3..1.8).contains(&f) => "emotion", 
-                        f if (1.0..1.3).contains(&f) => "social",
-                        f if (0.8..1.0).contains(&f) => "skill",
-                        _ => "knowledge",
-                    }.to_string()
-                }).collect();
-                
                 let n = phases.len() as f32;
                 let mut phase_updates = vec![0.0f32; phases.len()];
                 
                 for i in 0..all_updated_mems.len() {
                     let mut cross_sum = 0.0f32;
-                    for j in 0..all_updated_mems.len() {
-                        if i != j && cats[i] != cats[j] {  // Only cross-category coupling
-                            let sim = cosine_similarity(&all_updated_mems[i].1.vector, &all_updated_mems[j].1.vector);
-                            if sim > self.kuramoto.coupling_threshold * 0.5 {  // Lower threshold for cross-category
-                                cross_sum += sim * (phases[j] - phases[i]).sin();
-                            }
-                        }
+                    for &(j, sim) in &cross_coupled[i] {
+                        cross_sum += sim * (phases[j] - phases[i]).sin();
                     }
                     
                     phase_updates[i] = (cross_category_coupling / n) * cross_sum * dt;
@@ -4549,6 +4583,34 @@ mod tests {
         assert_eq!(conflicts, vec![(said, 2)]);
         // Control: the same label on something she did not say is dampened.
         assert!(engine.store.get(&heard).unwrap().unwrap().amplitude < 1.0);
+    }
+
+    #[test]
+    fn neighbour_sims_visits_the_same_terms_in_the_same_order_as_the_nested_loop() {
+        // A deterministic, non-trivial symmetric "similarity".
+        let v: Vec<Vec<f32>> = (0..23)
+            .map(|i| (0..16).map(|k| (((i * 31 + k * 17) % 13) as f32 - 6.0) * 0.37).collect())
+            .collect();
+        let band = |i: usize| i % 3;
+        for (threshold, cross) in [(0.1_f32, false), (-0.2, true)] {
+            let keep = |i: usize, j: usize| !cross || band(i) != band(j);
+            let rows = neighbour_sims(v.len(), threshold, keep, |i, j| cosine_similarity(&v[i], &v[j]));
+            let mut any = false;
+            for i in 0..v.len() {
+                let mut naive = Vec::new();
+                for j in 0..v.len() {
+                    if i != j && keep(i, j) {
+                        let s = cosine_similarity(&v[i], &v[j]);
+                        if s > threshold {
+                            naive.push((j, s));
+                        }
+                    }
+                }
+                any |= !naive.is_empty();
+                assert_eq!(rows[i], naive, "row {i} differs (threshold {threshold}, cross {cross})");
+            }
+            assert!(any, "fixture: the threshold must let some pairs through");
+        }
     }
 
     #[test]
