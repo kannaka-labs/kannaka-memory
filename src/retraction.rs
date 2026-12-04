@@ -17,6 +17,9 @@
 //! altered line is found by [`verify`]. The chain has no signature and no
 //! outside anchor: cutting lines off the END of the file, or rewriting the
 //! whole file with fresh hashes, is not detected by it.
+//! Future work, not built: an outside anchor for the chain head (or a
+//! signature on each line), so that a truncated tail or a full rewrite is
+//! found as well.
 //!
 //! Authority: [`append`] is the only writer and it needs a
 //! [`LocalAuthority`], which only the local `kannaka retract` command

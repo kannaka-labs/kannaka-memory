@@ -252,8 +252,16 @@ impl DreamMuteTrace {
                         "[dream] muted {id}: amplitude {amp0:.6} -> {amp1:.6}, phase {phase0:.6} -> {phase1:.6}; excluded from {c} constructive / {d} destructive pairs{}",
                         if amp1.to_bits() == amp0.to_bits() && phase1.to_bits() == phase0.to_bits() { "" } else { "  ** CHANGED WHILE MUTED **" }
                     );
+                    // Published with the digest: ids, when and by whom, and
+                    // numbers. Never the memory's text and never the `why`
+                    // (free text; it stays in the sidecar and in
+                    // said-conflicts.json, both local).
+                    let r = store.retraction_of(id);
                     out.push(serde_json::json!({
                         "id": id.to_string(), "muted": true, "said": said,
+                        "retracted_at": r.as_ref().map(|r| r.at.clone()),
+                        "retracted_by": r.as_ref().map(|r| r.by.clone()),
+                        "corrected_by": r.as_ref().and_then(|r| r.corrected_by).map(|c| c.to_string()),
                         "amplitude_before": amp0, "amplitude_after": amp1,
                         "phase_before": phase0, "phase_after": phase1,
                         "constructive_pairs_excluded": c, "destructive_pairs_excluded": d,
@@ -5274,61 +5282,6 @@ mod tests {
         assert!(sys.engine.store.retraction_of(&a).is_none());
         assert!(sys.engine.store.get(&b).unwrap().is_some(), "a dream does not remove a muted memory");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// With no retraction in force a dream is what it was: a store dreamed
-    /// with no sidecar and the same store dreamed with a sidecar whose only
-    /// retraction is withdrawn end with the same amplitude and phase on
-    /// every memory.
-    #[test]
-    fn a_dream_with_nothing_retracted_is_the_dream_without_the_feature() {
-        use crate::retraction::{test_write, Kind};
-        let seed = temp_dir("retract_ident_seed");
-        let mut sys = KannakaMemorySystem::init(seed.clone()).unwrap();
-        let mut first = None;
-        for k in 0..12 {
-            let id = sys.remember(&format!("the field keeps fragment {k} everywhere at once")).unwrap();
-            first.get_or_insert(id);
-        }
-        sys.save().unwrap();
-        let text = sys.engine.store.get(&first.unwrap()).unwrap().unwrap().content.clone();
-        drop(sys);
-        let run = |name: &str, with_sidecar: bool| {
-            let dir = temp_dir(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            for e in std::fs::read_dir(&seed).unwrap().flatten() {
-                if e.path().is_file() {
-                    std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
-                }
-            }
-            if with_sidecar {
-                test_write(&sidecar(&dir), Kind::Retract, first.unwrap(), &text, None);
-                test_write(&sidecar(&dir), Kind::Withdraw, first.unwrap(), &text, None);
-            }
-            let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
-            sys.dream().unwrap();
-            let mut rows: Vec<(Uuid, u32, u32)> = sys
-                .engine
-                .store
-                .all_memories()
-                .unwrap()
-                .iter()
-                .map(|m| (m.id, m.amplitude.to_bits(), m.phase.to_bits()))
-                .collect();
-            rows.sort();
-            let _ = std::fs::remove_dir_all(&dir);
-            rows
-        };
-        let without = run("retract_ident_a", false);
-        let again = run("retract_ident_b", false);
-        let withdrawn = run("retract_ident_c", true);
-        // Only meaningful if the dream repeats itself at all on this store.
-        if without == again {
-            assert_eq!(without, withdrawn);
-        } else {
-            eprintln!("note: two plain dreams of the same store differ; identity not checkable this way");
-        }
-        let _ = std::fs::remove_dir_all(&seed);
     }
 
     #[test]

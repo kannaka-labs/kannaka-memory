@@ -742,65 +742,11 @@ impl ConsolidationEngine {
         engine: &ResonanceEngine,
         working_set: &[Uuid],
     ) -> (Vec<InterferencePair>, Vec<(Uuid, usize, usize)>) {
-        let pairs = self.stage_detect(engine, working_set);
-        if engine.store.muted_count() == 0 {
-            return (pairs, Vec::new());
-        }
-        use std::collections::{BTreeMap, HashSet};
-        let mut muted_rows: Vec<Uuid> = engine
-            .store
-            .all_ids()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| engine.store.is_muted(id))
-            .collect();
-        muted_rows.sort();
-        let mut counts: BTreeMap<Uuid, (usize, usize)> = muted_rows.iter().map(|id| (*id, (0, 0))).collect();
-        let state = |id: &Uuid| {
-            engine.store.get(id).ok().flatten().map(|m| (m.vector.clone(), (m.phase, m.frequency, m.amplitude < 0.3)))
-        };
-        // The neighbour count the detection would have used with these rows in the set.
-        let k = 32.min((working_set.len() + muted_rows.len()).saturating_sub(1));
-        let mut seen: HashSet<(Uuid, Uuid)> = HashSet::new();
-        let mut count_pair = |a: Uuid, sa: (f32, f32, bool), b: Uuid, sim: f32, this: &Self| {
-            if a == b || sim <= this.interference_threshold {
-                return;
-            }
-            let key = if a < b { (a, b) } else { (b, a) };
-            if !seen.insert(key) {
-                return;
-            }
-            let Some((_, sb)) = state(&b) else { return };
-            let Some(kind) = this.classify_interference(sa, sb) else { return };
-            for id in [a, b] {
-                if let Some(c) = counts.get_mut(&id) {
-                    match kind {
-                        Interference::Constructive => c.0 += 1,
-                        Interference::Destructive => c.1 += 1,
-                    }
-                }
-            }
-        };
-        if k > 0 {
-            // From the muted row's own end.
-            for id in &muted_rows {
-                let Some((vec, sa)) = state(id) else { continue };
-                let Ok(neighbors) = engine.store.search(&vec, k + 1) else { continue };
-                for (nid, sim) in neighbors {
-                    count_pair(*id, sa, nid, sim, self);
-                }
-            }
-            // From the live rows' end: muted rows that sat in a live row's
-            // nearest neighbours.
-            for id in working_set {
-                let Some((vec, sa)) = state(id) else { continue };
-                let Ok((_, displaced)) = Self::search_live(engine, &vec, k + 1) else { continue };
-                for (nid, sim) in displaced {
-                    count_pair(*id, sa, nid, sim, self);
-                }
-            }
-        }
-        (pairs, counts.into_iter().map(|(id, (c, d))| (id, c, d)).collect())
+        self.stage_detect_inner(engine, working_set)
+    }
+
+    fn stage_detect(&self, engine: &ResonanceEngine, working_set: &[Uuid]) -> Vec<InterferencePair> {
+        self.stage_detect_inner(engine, working_set).0
     }
 
     /// Stage 2: Detect interference patterns between memory pairs.
@@ -808,8 +754,54 @@ impl ConsolidationEngine {
     /// Uses brute-force neighbor search. In HRM, associations are emergent from interference, not indexed.
     /// brute-force O(n�). Each memory queries its K nearest neighbors, then
     /// checks phase alignment to classify as constructive or destructive.
-    fn stage_detect(&self, engine: &ResonanceEngine, working_set: &[Uuid]) -> Vec<InterferencePair> {
-        use std::collections::HashSet;
+    ///
+    /// The second value is, per muted row (retraction), the constructive and
+    /// destructive pairs it would have been in and was left out of. It is
+    /// gathered in the same pass: the muted rows a live row's search turned
+    /// up, plus one search from each muted row's own end. Empty when nothing
+    /// is muted.
+    fn stage_detect_inner(
+        &self,
+        engine: &ResonanceEngine,
+        working_set: &[Uuid],
+    ) -> (Vec<InterferencePair>, Vec<(Uuid, usize, usize)>) {
+        use std::collections::{BTreeMap, HashSet};
+
+        let any_muted = engine.store.muted_count() > 0;
+        let mut muted_counts: BTreeMap<Uuid, (usize, usize)> = BTreeMap::new();
+        let mut muted_seen: HashSet<(Uuid, Uuid)> = HashSet::new();
+        if any_muted {
+            for id in engine.store.all_ids().unwrap_or_default() {
+                if engine.store.is_muted(&id) {
+                    muted_counts.insert(id, (0, 0));
+                }
+            }
+        }
+        // One would-be pair with a muted row on at least one side.
+        let mut count_muted_pair =
+            |a: Uuid, sa: (f32, f32, bool), b: Uuid, sim: f32, counts: &mut BTreeMap<Uuid, (usize, usize)>| {
+                if a == b || sim <= self.interference_threshold {
+                    return;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if !muted_seen.insert(key) {
+                    return;
+                }
+                let Some(sb) =
+                    engine.store.get(&b).ok().flatten().map(|m| (m.phase, m.frequency, m.amplitude < 0.3))
+                else {
+                    return;
+                };
+                let Some(kind) = self.classify_interference(sa, sb) else { return };
+                for id in [a, b] {
+                    if let Some(c) = counts.get_mut(&id) {
+                        match kind {
+                            Interference::Constructive => c.0 += 1,
+                            Interference::Destructive => c.1 += 1,
+                        }
+                    }
+                }
+            };
 
         // Number of nearest neighbors to query per memory.
         // Higher = more thorough but slower. 32 catches most interference pairs.
@@ -817,7 +809,28 @@ impl ConsolidationEngine {
         // the top hit (similarity=1.0); the self-result is filtered below.
         let k_neighbors: usize = 32.min(working_set.len().saturating_sub(1));
         if k_neighbors == 0 {
-            return Vec::new();
+            return (Vec::new(), muted_counts.into_iter().map(|(id, (c, d))| (id, c, d)).collect());
+        }
+        if any_muted {
+            // From each muted row's own end, with the neighbour count the
+            // detection would have used had these rows been in the set.
+            let k = 32.min((working_set.len() + muted_counts.len()).saturating_sub(1));
+            let rows: Vec<Uuid> = muted_counts.keys().copied().collect();
+            for id in rows {
+                let Some((vec, sa)) = engine
+                    .store
+                    .get(&id)
+                    .ok()
+                    .flatten()
+                    .map(|m| (m.vector.clone(), (m.phase, m.frequency, m.amplitude < 0.3)))
+                else {
+                    continue;
+                };
+                let Ok(neighbors) = engine.store.search(&vec, k + 1) else { continue };
+                for (nid, sim) in neighbors {
+                    count_muted_pair(id, sa, nid, sim, &mut muted_counts);
+                }
+            }
         }
 
         let mut pairs = Vec::new();
@@ -834,7 +847,13 @@ impl ConsolidationEngine {
             // Internal search for dream consolidation � raw similarity without observation.
             // Dreams should NOT count as attention (observation would amplify during annealing).
             let neighbors = match Self::search_live(engine, &vec_a, k_neighbors + 1) {
-                Ok((n, _)) => n,
+                Ok((n, displaced)) => {
+                    // Muted rows that sat in this live row's nearest neighbours.
+                    for (nid, sim) in displaced {
+                        count_muted_pair(id, (phase_a, freq_a, low_amp_a), nid, sim, &mut muted_counts);
+                    }
+                    n
+                }
                 Err(_) => continue,
             };
 
@@ -874,7 +893,7 @@ impl ConsolidationEngine {
                 });
             }
         }
-        pairs
+        (pairs, muted_counts.into_iter().map(|(id, (c, d))| (id, c, d)).collect())
     }
 
     /// Stage 3: Bundle memories at each layer into summary vectors at the next layer.
