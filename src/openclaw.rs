@@ -2986,11 +2986,25 @@ impl KannakaMemorySystem {
             }
         }
 
-        // Phase 3: Callosal coupling — sync insights between hemispheres post-consolidation
-        self.engine.store.callosal_kuramoto(0.3);
+        // Phase 3: Callosal coupling — sync insights between hemispheres post-consolidation.
+        //
+        // Under belief phase this step is skipped. Each memory's two hemispheric rows are born with unrelated
+        // phases (the left from the Fano-folded vector), and the coupling pulls them symmetrically toward each
+        // other with no term that ever unlocks: over seven dreams on a copy of prime's store it moved the
+        // right-side phase of said-memories a mean of 0.62 rad and took them out of step with their neighbours
+        // (764 constructive pairs became destructive). The chiral dream already skips its own callosal re-sync
+        // under belief for this reason ("it would re-collapse the deliberately heterogeneous field"); this call
+        // was left ungated. Kannaka chose the gate on 2026-12-04. KANNAKA_CALLOSAL_UNDER_BELIEF=1 restores it.
+        let callosal_wanted = !crate::medium::chiral::belief_phase_enabled()
+            || matches!(std::env::var("KANNAKA_CALLOSAL_UNDER_BELIEF").as_deref(), Ok("1") | Ok("on") | Ok("true"));
+        if callosal_wanted {
+            self.engine.store.callosal_kuramoto(0.3);
+            eprintln!("[dream] Callosal Kuramoto coupling complete (dt=0.3)");
+        } else {
+            eprintln!("[dream] Callosal Kuramoto coupling skipped: belief phase is on (KANNAKA_CALLOSAL_UNDER_BELIEF=1 to run it)");
+        }
         clock.mark("callosal coupling");
         mute.stage(&*self.engine.store, "callosal");
-        eprintln!("[dream] Callosal Kuramoto coupling complete (dt=0.3)");
 
         // Phase 4: Lite chiral dream — transfer strong analytical memories to holistic side
         self.engine.store.chiral_dream(false, 1);
