@@ -843,7 +843,7 @@ fn print_plan(out: &mut dyn Write, p: &Plan, target: &ChiralMedium, target_path:
         if r.scale.is_none() {
             notes.push_str("; no scale in the source");
         }
-        if retracted.contains_key(&r.id) {
+        if retracted.contains_key(&r.id) || retracted.contains_key(&r.memory) {
             notes.push_str("; RETRACTED in the target's log, it comes back muted");
         }
         if r.right.meta.expires_at.map(|t| t < now).unwrap_or(false) {
