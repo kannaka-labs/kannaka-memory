@@ -119,6 +119,12 @@ use handlers_substrate::{
 mod handlers_facets;
 use handlers_facets::handle_facets;
 
+// `kannaka restore-rows`: exact row copy from a kept store file. Never builds
+// a memory system (no clamp, no cache, no Drop autosave).
+#[path = "handlers/restore_rows.rs"]
+mod handlers_restore_rows;
+use handlers_restore_rows::handle_restore_rows;
+
 // Reinforce-on-repeat cleanup (`kannaka dedupe`): collapses duplicate sets
 // written before the write path started reinforcing. Operator-invoked only.
 #[path = "handlers/dedupe.rs"]
@@ -2160,7 +2166,7 @@ fn is_builtin_subcommand(verb: &str) -> bool {
         // which ignores --check / --bootstrap-tui / --install flags.
         "init"
         // memory primitives
-        | "remember" | "recall" | "search" | "forget" | "prune-prefix"
+        | "remember" | "recall" | "search" | "forget" | "prune-prefix" | "restore-rows"
         | "retract" | "retractions"
         | "boost" | "relate" | "triage" | "promote" | "pin" | "demote"
         | "research" | "dispatch" | "research-suggest"
@@ -2907,6 +2913,13 @@ fn main() {
     } else {
         data_dir()
     };
+
+    // `restore-rows` copies rows between two store files at the file level.
+    // It takes its own locks and never builds the memory system below, whose
+    // load clamps energies and whose Drop saves.
+    if args[command_start] == "restore-rows" {
+        process::exit(handle_restore_rows(&cfg, &dir, &args[command_start..]));
+    }
 
     // ADR-0036: a dream that loses the write-lock race used to discover that
     // only AFTER the ~60s HRM load (the lock try lived inside the dream arm).

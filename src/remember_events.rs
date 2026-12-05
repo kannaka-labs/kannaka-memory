@@ -46,6 +46,9 @@ pub const VIA_IMPORT: &str = "import";
 pub const VIA_RESEARCH: &str = "research";
 /// `hear` / `watch` / `see`.
 pub const VIA_PERCEPTION: &str = "perception";
+/// `kannaka restore-rows`: a row copied back, exactly, from a kept store file.
+/// Always at the `ids` level or `off`, never with text.
+pub const VIA_RESTORE: &str = "restore";
 /// The seed memories `kannaka init` writes.
 pub const VIA_SEED: &str = "seed";
 /// Anything that did not name itself (library callers).
