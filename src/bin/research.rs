@@ -3486,15 +3486,14 @@ fn run_experiment_l5_session(params: &Params) {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(7);
-    // K=2.0 confirmed optimal post-plumbing-fix (Jul 12 2026 K-sweep re-run against
-    // b60f757 normalization): transfer=0.938 at K=2.0 vs 0.866 at K=3.0 and 0.803 at
-    // K=1.5. The prior K=0.5 default was carried over from a pre-plumbing K-sweep and
-    // measured against stage_sync silently ignoring params.kuramoto_*. KURAMOTO_COUPLING
-    // env var still overrides.
+    // K=5.0 confirmed optimal post-dampening-fix (2026-12-05 K-sweep after 87882d1):
+    // transfer=0.196 at K=5.0 vs 0.094 at K=2.0 and 0.047 at K=7.0 (new harness, ages
+    // + destructive_penalty 0.40). xi_robustness_v2 is K-insensitive at 0.436 across all
+    // K values tested. KURAMOTO_COUPLING env var still overrides.
     l5_params.kuramoto_coupling = std::env::var("KURAMOTO_COUPLING")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(2.0);
+        .unwrap_or(5.0);
     // DREAM_GRAVITY=0.35 confirmed optimal (Jul 31 2026 notes): the pre-dream phase
     // topology gets weighted 0.35× toward the attractor's phase-neighbors, reinforcing
     // B_primed vs B_naive transfer distinction. DREAM_GRAVITY env var still overrides.
