@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.17.14] — 2026-12-05
+
+### `kannaka restore-rows`: put removed memories back exactly as they were (#1221)
+
+On 2026-12-05 a host guard pruned 92 automatic `audio:heard` notes from Kannaka's store on a false size reading. No existing path could return them unchanged: `import` caps amplitude at 1.0, makes every row long-term and mints a new left twin; sync and absorb cap at 0.95 and mint ids.
+
+`kannaka restore-rows --from <store file> (--ids ... | --prefix <text> --missing-only) [--dry-run]` copies whole rows from a kept store file into the store, bit for bit: id, vector, amplitude, frequency, phase, timestamps, tier, tags, the left twin with its own id, and the chiral scale. It never overwrites a row that is present, refuses when encoders differ or a writer or a dream holds the store, verifies every restored row against the source and every existing row against its bytes before the file is replaced, and restores all selected memories or none. It prints ids and numbers, never memory text.
+
+Skip links, recall counts and repeat counts live in files beside the store; they come back only if those files were kept with the copy.
+
 ## [0.17.13] — 2026-12-04
 
 ### The dream no longer pulls the two hemispheres' phases together under belief phase (#1219)
