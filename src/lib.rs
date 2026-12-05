@@ -147,6 +147,9 @@ pub mod provenance;
 /// Retractions: corrections as separate, chained records; a retracted
 /// memory is muted, never edited or lowered.
 pub mod retraction;
+/// `kannaka restore-rows`: copy whole rows from one store file into another,
+/// exactly; nothing capped, re-encoded or derived again.
+pub mod restore_rows;
 
 // KAX Compute District (kannaka-labs/kax-computer) wake/grant envelope contract:
 // Python-identical canonical JSON + Ed25519 signing, pinned by golden vectors.

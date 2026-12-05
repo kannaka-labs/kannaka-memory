@@ -235,6 +235,31 @@ EXAMPLE:
   kannaka prune-prefix "audio:/home/opc/kannaka-radio/chunks/" --dry-run"#,
         ))
         .subcommand(passthrough_doc(
+            "restore-rows",
+            "Copy whole rows back from a kept store file, exactly",
+            r#"Copy memories from another .hrm file into this store exactly as they are in that file:
+vector, energy (also above 1.0), frequency, phase, timestamps, tier, tags, facets, the left
+twin with its own id, and the chiral scale. Nothing is capped, re-encoded or derived again.
+An id already in this store is never overwritten. The result is checked row by row, and
+every row the store already had is checked to be unchanged, before the store is replaced.
+
+FLAGS:
+  --from <file>             the store file to copy from (for example a pre-prune copy)
+  --ids <file|id,id,...>    the memories to restore
+  --prefix <text>           every memory of the source starting with <text> that this
+                            store lacks; needs --missing-only
+  --missing-only            skip (and report) memories already present instead of refusing
+  --source-encoder <stamp>  the encoder the source was written with, when no .encoder
+                            file sits beside it; must match this store's
+  --dry-run                 print what would be copied; write nothing, take no lock
+
+EXIT: 0 done (or nothing to do), 1 bad arguments or unreadable file,
+      2 the check failed and the store was not replaced, 3 refused.
+
+EXAMPLE:
+  kannaka restore-rows --from /keep/kannaka.hrm.pre-prune --prefix "audio:heard" --missing-only --dry-run"#,
+        ))
+        .subcommand(passthrough_doc(
             "boost",
             "Increase a memory's amplitude (salience)",
             r#"Increase a memory's amplitude / salience by id.
