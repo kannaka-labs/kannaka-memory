@@ -295,7 +295,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         // A read-only process: refused at once, whatever else is free.
-        let err = take_restore_locks(dir.path(), 2, true).unwrap_err();
+        let err = take_restore_locks(dir.path(), 2, true).err().expect("must refuse");
         assert!(err.contains("KANNAKA_READONLY"), "{err}");
         assert!(try_acquire_oneshot_lock(dir.path()).is_some());
 
@@ -305,13 +305,13 @@ mod tests {
 
         // Held by another writer: refused after the wait, never proceeding.
         let started = std::time::Instant::now();
-        let err = take_restore_locks(dir.path(), 1, false).unwrap_err();
+        let err = take_restore_locks(dir.path(), 1, false).err().expect("must refuse");
         assert!(err.contains("one-shot lock"), "{err}");
         assert!(started.elapsed() >= std::time::Duration::from_millis(900), "it must wait before refusing");
         drop(lock);
 
         // Lock switched off: refused at once.
-        let err = take_restore_locks(dir.path(), 0, false).unwrap_err();
+        let err = take_restore_locks(dir.path(), 0, false).err().expect("must refuse");
         assert!(err.contains("switched off"), "{err}");
 
         // A dream run holds its lock: refused at once.
@@ -321,7 +321,7 @@ mod tests {
             use std::os::unix::io::AsRawFd;
             assert_eq!(unsafe { libc::flock(dream.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
         }
-        let err = take_restore_locks(dir.path(), 2, false).unwrap_err();
+        let err = take_restore_locks(dir.path(), 2, false).err().expect("must refuse");
         assert!(err.contains("dream"), "{err}");
         assert!(try_acquire_oneshot_lock(dir.path()).is_some(), "a refusal must not leave the one-shot lock held");
         drop(dream);
