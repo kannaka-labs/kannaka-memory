@@ -1156,7 +1156,10 @@ impl Medium {
     /// Pre-fix, a default `kannaka ask` (top-8 recall) paid ~16 full
     /// quadratic field passes for the observation side-effect alone —
     /// minutes of CPU on a 650-wavefront medium.
-    pub(crate) fn observe_wavefronts(&mut self, observations: &[(usize, f32)]) {
+    ///
+    /// Public so research harnesses (the SpaceChild workshop lab) can replay
+    /// recall's observation side effect on a bare medium.
+    pub fn observe_wavefronts(&mut self, observations: &[(usize, f32)]) {
         let mut observed_any = false;
         for &(idx, intensity) in observations {
             if self.observe_wavefront_inner(idx, intensity) {

@@ -42,7 +42,13 @@ impl Medium {
 
         let n = self.wavefront_count();
         let threshold = 0.5; // Minimum dot product for interference
-        let eta = 0.02; // Dampening rate — gentle, field stays biased
+        // Opt-in activity modulation (activity.rs). With none set, eta and the
+        // coupling strength are the literal constants below, unchanged.
+        let activity = self.activity;
+        let eta = match activity {
+            None => 0.02, // Dampening rate — gentle, field stays biased
+            Some(a) => 0.02 * a.damping_gain,
+        };
 
         // Compute pairwise interference matrix
         let interference_matrix = self.compute_interference_matrix(threshold);
@@ -107,9 +113,18 @@ impl Medium {
 
                 if coupling_count > 0 {
                     let target_phase = phase_coupling / coupling_count as f32;
-                    let coupling_strength = 0.05 * dt;
+                    let coupling_strength = match activity {
+                        None => 0.05 * dt,
+                        Some(a) => 0.05 * dt * a.coupling_gain,
+                    };
                     self.store.phase[i] += coupling_strength * (target_phase - self.store.phase[i]).sin();
                 }
+            }
+        }
+
+        if let Some(a) = activity {
+            if a.phase_perturbation > 0.0 {
+                self.apply_chiral_field_perturbation(a.phase_perturbation);
             }
         }
     }

@@ -16,6 +16,7 @@ pub use crate::consciousness::{
 };
 
 pub mod types;
+pub mod activity;
 pub mod wavefront_store;
 pub mod core;
 pub mod persistence;
@@ -55,6 +56,9 @@ pub struct Medium {
     /// the retractions sidecar; never saved. Empty unless something is
     /// retracted.
     pub(crate) muted: crate::retraction::MutedRows,
+    /// Opt-in activity modulation of the dynamics (`activity.rs`, research
+    /// campaign ks-substrate-sense). `None` unless set; never saved.
+    pub(crate) activity: Option<activity::ActivityModulation>,
 }
 
 impl Medium {
@@ -67,6 +71,7 @@ impl Medium {
             total_energy_added: 0.0,
             total_energy_dampened: 0.0,
             muted: Default::default(),
+            activity: None,
         }
     }
 
