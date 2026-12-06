@@ -523,7 +523,7 @@ EXAMPLE:
                 .about("Agent identity: register/login/whoami/logout (SpaceChild SSO) + keygen/pubkey/enroll-seed/vouch/revoke (inc-1 crypto identity + corroboration trust root)")
                 .long_about(
                     "kannaka identity — two identity layers for a swarm agent.\n\n\
-                     SpaceChild SSO session (KANNAKA_AUTH_URL to override endpoint):\n  \
+                     SpaceChild SSO session at https://spacechild.love (KANNAKA_AUTH_URL to override the host):\n  \
                      register | login | whoami | logout\n\n\
                      inc-1 cryptographic swarm identity + corroboration trust root:\n  \
                      keygen                  ensure <data_dir>/node_key.ed25519, print base64 pubkey (idempotent)\n  \
