@@ -120,10 +120,10 @@ mod tests {
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Golden digest of `built()` + `run()` with no modulation, recorded on
-    /// master d243ad5 (before this module existed). If this changes, the
+    /// Golden digest of `built()` + `run()` with no modulation, recorded with
+    /// master d243ad5's dynamics.rs on Windows and on Linux (same value). If this changes, the
     /// unmodulated dynamics changed.
-    const GOLDEN: &str = "bad71822bafab42c4e839ab8be6f73895d3bb304f235c55d92515c179f549197";
+    const GOLDEN: &str = "9bf668dfe7ffc4fe3ac90df0712ee4c963f6d27ed4ffde6969c812abb8c0ccee";
 
     #[test]
     fn unset_is_byte_identical_to_master() {
