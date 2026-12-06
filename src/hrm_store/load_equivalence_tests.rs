@@ -296,8 +296,9 @@ fn same_or_in_window(a: i64, b: i64, window: (i64, i64)) -> bool {
 }
 
 fn assert_same_flat(a: &Medium, b: &Medium, window: (i64, i64), ctx: &str) {
-    let Medium { store, audio_codebook, visual_codebook, total_energy_added, total_energy_dampened, muted } = a;
+    let Medium { store, audio_codebook, visual_codebook, total_energy_added, total_energy_dampened, muted, activity } = a;
     assert_eq!(**muted, *b.muted, "{ctx}: flat muted rows");
+    assert_eq!(*activity, b.activity, "{ctx}: flat activity modulation");
     assert_eq!((store.len, store.dims), (b.store.len, b.store.dims), "{ctx}: flat len/dims");
     // Capacity is part of the comparison: the whole tensor, spare rows too.
     assert_same_tensor(flat_rows(store), flat_rows(&b.store), &format!("{ctx}: flat"));

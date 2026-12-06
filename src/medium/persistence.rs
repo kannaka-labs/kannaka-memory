@@ -555,6 +555,7 @@ impl Medium {
             total_energy_added: 0.0,
             total_energy_dampened: 0.0,
             muted: Default::default(),
+            activity: None,
         })
     }
 }
