@@ -1,32 +1,44 @@
 //! Identity — spacechild-auth SSO credentials for swarm agents.
 //!
 //! Step 1 of giving Kannaka swarm agents real cryptographic identities:
-//! a thin client for the spacechild-auth SSO service
-//! (<https://auth.spacechild.love>) plus a token store at
-//! `<data_dir>/identity.json`. Today the swarm identifies agents by bare
-//! NATS agent_id strings; this module is the substrate for upgrading
-//! those to verifiable identities without touching the HRM core or the
-//! swarm/NATS internals.
+//! a thin client for the SpaceChild sign-in, served by Space-Child-Dream at
+//! <https://spacechild.love> under `/api/space-child-auth`, plus a token
+//! store at `<data_dir>/identity.json`. Today the swarm identifies agents
+//! by bare NATS agent_id strings; this module is the substrate for
+//! upgrading those to verifiable identities without touching the HRM core
+//! or the swarm/NATS internals.
 //!
-//! Contract (source of truth: spacechild-auth `src/routes.ts`):
-//! - `POST /auth/register {email,password}` →
-//!   `{success, user{id,email}, accessToken?, refreshToken?, requiresVerification?}`
-//!   (tokens are absent when email verification is required first)
-//! - `POST /auth/login {email,password}` → same shape; may instead return
-//!   `{requiresMfa, partialToken, ...}` which this CLI does not support
-//! - `POST /auth/refresh {refreshToken}` → `{accessToken, refreshToken}`
-//! - `GET /auth/user` with `Authorization: Bearer` → `{id, email, ...}`
+//! Before 0.17.15 the default was `https://auth.spacechild.love` with
+//! `/auth/*` paths. That host is now only a proxy to spacechild.love, so
+//! the CLI calls spacechild.love directly.
 //!
-//! Endpoint override: `KANNAKA_AUTH_URL` env > built-in default. Tokens
-//! are never logged or printed — `whoami` surfaces user id/email/expiry
-//! only, with expiry read from the access token's JWT `exp` claim.
+//! Contract (source of truth: Space-Child-Dream
+//! `server/space-child-auth-routes.ts`), all under `/api/space-child-auth`:
+//! - `POST /register {email,password}` →
+//!   `{user{id,email}, requiresVerification?, message?}` (tokens are absent
+//!   while email verification is required first)
+//! - `POST /login {email,password}` → `{user{id,email}, accessToken,
+//!   refreshToken}`; may instead return `{requiresMfa, partialToken, ...}`
+//!   which this CLI does not support
+//! - `POST /refresh {refreshToken}` → `{accessToken, refreshToken}`
+//! - `GET /user` with `Authorization: Bearer` → `{id, email, ...}`
+//! - ZK sign-in (`/zk/*`) is retired and answers 410; this CLI never used it.
+//!
+//! Endpoint override: `KANNAKA_AUTH_URL` env > built-in default. It is the
+//! host (e.g. `http://localhost:5000`); a value that already ends in
+//! `/api/space-child-auth` also works. Tokens are never logged or printed —
+//! `whoami` surfaces user id/email/expiry only, with expiry read from the
+//! access token's JWT `exp` claim.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Default spacechild-auth base URL. Override with `KANNAKA_AUTH_URL`.
-pub const DEFAULT_AUTH_URL: &str = "https://auth.spacechild.love";
+/// Default SpaceChild sign-in host. Override with `KANNAKA_AUTH_URL`.
+pub const DEFAULT_AUTH_URL: &str = "https://spacechild.love";
+
+/// Path prefix of the sign-in API on the host.
+pub const AUTH_API_PREFIX: &str = "/api/space-child-auth";
 
 /// Per-request timeout. Auth round-trips are small; anything slower than
 /// this means the service is down and the operator should hear about it.
@@ -73,6 +85,9 @@ pub enum IdentityError {
     /// (e.g. MFA-gated login).
     #[error("{0}")]
     Unsupported(String),
+    /// 410 Gone: the service has retired this route (as it did ZK sign-in).
+    #[error("auth route retired by the service (410): {0}")]
+    Gone(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -238,9 +253,18 @@ pub struct AuthClient {
 }
 
 impl AuthClient {
+    /// `base` is the host; a value that already ends in
+    /// `/api/space-child-auth` is accepted and not doubled.
     pub fn new(base: impl Into<String>) -> Self {
         let base = base.into();
+        let base = base.trim().trim_end_matches('/');
+        let base = base.strip_suffix(AUTH_API_PREFIX).unwrap_or(base);
         Self { base: base.trim_end_matches('/').to_string() }
+    }
+
+    /// Full URL of a sign-in API route, e.g. `endpoint("/login")`.
+    pub fn endpoint(&self, route: &str) -> String {
+        format!("{}{}{}", self.base, AUTH_API_PREFIX, route)
     }
 
     /// Client against `KANNAKA_AUTH_URL` env > built-in default.
@@ -252,10 +276,10 @@ impl AuthClient {
         &self.base
     }
 
-    /// `POST /auth/register {email, password}`.
+    /// `POST /api/space-child-auth/register {email, password}`.
     pub fn register(&self, email: &str, password: &str) -> Result<RegisterOutcome, IdentityError> {
         let v = self.post_json(
-            "/auth/register",
+            "/register",
             serde_json::json!({ "email": email, "password": password }),
         )?;
         let user_id = v["user"]["id"]
@@ -276,11 +300,11 @@ impl AuthClient {
         })
     }
 
-    /// `POST /auth/login {email, password}`. MFA-gated accounts are
-    /// rejected with `Unsupported` — this CLI has no MFA flow yet.
+    /// `POST /api/space-child-auth/login {email, password}`. MFA-gated
+    /// accounts are rejected with `Unsupported` — this CLI has no MFA flow yet.
     pub fn login(&self, email: &str, password: &str) -> Result<LoginOutcome, IdentityError> {
         let v = self.post_json(
-            "/auth/login",
+            "/login",
             serde_json::json!({ "email": email, "password": password }),
         )?;
         if v["requiresMfa"].as_bool().unwrap_or(false) {
@@ -304,10 +328,11 @@ impl AuthClient {
         Ok(LoginOutcome { user_id, email, access_token: access, refresh_token: refresh })
     }
 
-    /// `POST /auth/refresh {refreshToken}` → new `(access, refresh)` pair.
+    /// `POST /api/space-child-auth/refresh {refreshToken}` → new
+    /// `(access, refresh)` pair.
     pub fn refresh(&self, refresh_token: &str) -> Result<(String, String), IdentityError> {
         let v = self.post_json(
-            "/auth/refresh",
+            "/refresh",
             serde_json::json!({ "refreshToken": refresh_token }),
         )?;
         let access = v["accessToken"]
@@ -321,10 +346,11 @@ impl AuthClient {
         Ok((access, refresh))
     }
 
-    /// `GET /auth/user` with `Authorization: Bearer`. A 401 surfaces as
-    /// `Status { status: 401, .. }` so callers can drive auto-refresh.
+    /// `GET /api/space-child-auth/user` with `Authorization: Bearer`. A 401
+    /// surfaces as `Status { status: 401, .. }` so callers can drive
+    /// auto-refresh.
     pub fn user(&self, access_token: &str) -> Result<UserInfo, IdentityError> {
-        let url = format!("{}/auth/user", self.base);
+        let url = self.endpoint("/user");
         let resp = ureq::get(&url)
             .set("Authorization", &format!("Bearer {access_token}"))
             .timeout(HTTP_TIMEOUT)
@@ -348,7 +374,7 @@ impl AuthClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, IdentityError> {
-        let url = format!("{}{}", self.base, path);
+        let url = self.endpoint(path);
         let resp = ureq::post(&url)
             .set("Content-Type", "application/json")
             .timeout(HTTP_TIMEOUT)
@@ -363,9 +389,25 @@ impl AuthClient {
         resp: Result<ureq::Response, ureq::Error>,
     ) -> Result<serde_json::Value, IdentityError> {
         match resp {
-            Ok(r) => r
-                .into_json::<serde_json::Value>()
-                .map_err(|e| IdentityError::Parse(e.to_string())),
+            Ok(r) => {
+                // A web app answers unknown paths with its HTML page and a
+                // 200 (spacechild.love does this for the old `/auth/*`
+                // paths), so say that instead of a bare JSON parse error.
+                let body = r.into_string().map_err(|e| IdentityError::Parse(e.to_string()))?;
+                serde_json::from_str::<serde_json::Value>(&body).map_err(|_| {
+                    if body.trim_start().starts_with('<') {
+                        IdentityError::Parse(
+                            "got an HTML page, not JSON: KANNAKA_AUTH_URL should be the \
+                             sign-in host (default https://spacechild.love)"
+                                .into(),
+                        )
+                    } else {
+                        let mut b = body;
+                        b.truncate(200);
+                        IdentityError::Parse(format!("response is not JSON: {b}"))
+                    }
+                })
+            }
             Err(ureq::Error::Status(code, r)) => {
                 let body = r.into_string().unwrap_or_default();
                 let message = serde_json::from_str::<serde_json::Value>(&body)
@@ -381,6 +423,9 @@ impl AuthClient {
                         b.truncate(200);
                         b
                     });
+                if code == 410 {
+                    return Err(IdentityError::Gone(message));
+                }
                 Err(IdentityError::Status { status: code, message })
             }
             Err(e) => Err(IdentityError::Transport(e.to_string())),
@@ -461,6 +506,209 @@ mod tests {
     fn client_base_trims_trailing_slash() {
         let c = AuthClient::new("https://auth.example.com/");
         assert_eq!(c.base_url(), "https://auth.example.com");
+    }
+
+    #[test]
+    fn default_is_spacechild_love_not_the_auth_proxy() {
+        assert_eq!(DEFAULT_AUTH_URL, "https://spacechild.love");
+        assert!(!DEFAULT_AUTH_URL.contains("auth.spacechild.love"));
+        assert_eq!(
+            AuthClient::new(DEFAULT_AUTH_URL).endpoint("/login"),
+            "https://spacechild.love/api/space-child-auth/login"
+        );
+    }
+
+    #[test]
+    fn base_with_api_prefix_is_not_doubled() {
+        for base in [
+            "https://spacechild.love/api/space-child-auth",
+            "https://spacechild.love/api/space-child-auth/",
+            "https://spacechild.love/",
+        ] {
+            assert_eq!(
+                AuthClient::new(base).endpoint("/user"),
+                "https://spacechild.love/api/space-child-auth/user",
+                "base {base}"
+            );
+        }
+    }
+
+    // -- HTTP contract against a loopback server -------------------------
+    //
+    // One-shot server on 127.0.0.1: accepts one request, records it, sends
+    // a canned response. Nothing leaves the machine.
+
+    struct Seen {
+        request_line: String,
+        headers: String,
+        body: String,
+    }
+
+    fn serve_once(
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) -> (String, std::sync::mpsc::Receiver<Seen>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                let n = s.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                if n == 0 {
+                    break buf.len();
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+            let request_line = head.lines().next().unwrap_or_default().to_string();
+            s.write_all(response.as_bytes()).unwrap();
+            let _ = tx.send(Seen { request_line, headers: head, body });
+        });
+        (base, rx)
+    }
+
+    fn seen(rx: &std::sync::mpsc::Receiver<Seen>) -> Seen {
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("server saw a request")
+    }
+
+    #[test]
+    fn login_posts_to_space_child_auth_login() {
+        let (base, rx) = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"user":{"id":"u1","email":"agent@example.com"},"accessToken":"a.b.c","refreshToken":"r1"}"#,
+        );
+        let out = AuthClient::new(base).login("agent@example.com", "pw-123456").unwrap();
+        let s = seen(&rx);
+        assert_eq!(s.request_line, "POST /api/space-child-auth/login HTTP/1.1");
+        let body: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+        assert_eq!(body["email"], "agent@example.com");
+        assert_eq!(body["password"], "pw-123456");
+        assert_eq!(out.user_id, "u1");
+        assert_eq!(out.access_token, "a.b.c");
+        assert_eq!(out.refresh_token, "r1");
+    }
+
+    #[test]
+    fn login_mfa_is_unsupported() {
+        let (base, rx) = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"requiresMfa":true,"partialToken":"p","user":{"id":"u1","email":"e@x"}}"#,
+        );
+        let err = AuthClient::new(base).login("e@x", "pw").unwrap_err();
+        seen(&rx);
+        assert!(matches!(err, IdentityError::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn register_without_tokens_requires_verification() {
+        let (base, rx) = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"user":{"id":"u2","email":"new@example.com"},"requiresVerification":true,"message":"Please check your email"}"#,
+        );
+        let out = AuthClient::new(base).register("new@example.com", "pw-123456").unwrap();
+        assert_eq!(seen(&rx).request_line, "POST /api/space-child-auth/register HTTP/1.1");
+        assert_eq!(out.user_id, "u2");
+        assert!(out.tokens.is_none());
+        assert!(out.requires_verification);
+    }
+
+    #[test]
+    fn refresh_posts_refresh_token() {
+        let (base, rx) =
+            serve_once("200 OK", "application/json", r#"{"accessToken":"a2","refreshToken":"r2"}"#);
+        let pair = AuthClient::new(base).refresh("r1").unwrap();
+        let s = seen(&rx);
+        assert_eq!(s.request_line, "POST /api/space-child-auth/refresh HTTP/1.1");
+        let body: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+        assert_eq!(body["refreshToken"], "r1");
+        assert_eq!(pair, ("a2".to_string(), "r2".to_string()));
+    }
+
+    #[test]
+    fn user_sends_bearer_and_reads_dream_shape() {
+        let (base, rx) = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"id":"u1","email":"agent@example.com","firstName":null,"role":"user","createdAt":"2026-12-06T00:00:00Z"}"#,
+        );
+        let u = AuthClient::new(base).user("tok-xyz").unwrap();
+        let s = seen(&rx);
+        assert_eq!(s.request_line, "GET /api/space-child-auth/user HTTP/1.1");
+        assert!(
+            s.headers.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-xyz")),
+            "{}",
+            s.headers
+        );
+        assert_eq!(u.id, "u1");
+        assert_eq!(u.email_verified, None);
+        assert_eq!(u.created_at.as_deref(), Some("2026-12-06T00:00:00Z"));
+    }
+
+    #[test]
+    fn user_401_is_status_for_auto_refresh() {
+        let (base, rx) = serve_once("401 Unauthorized", "application/json", r#"{"message":"Unauthorized"}"#);
+        let err = AuthClient::new(base).user("stale").unwrap_err();
+        seen(&rx);
+        assert!(matches!(err, IdentityError::Status { status: 401, ref message } if message == "Unauthorized"), "{err}");
+    }
+
+    #[test]
+    fn retired_route_410_is_gone_with_server_message() {
+        let (base, rx) = serve_once(
+            "410 Gone",
+            "application/json",
+            r#"{"error":"ZK sign-in is disabled. Sign in with email and password."}"#,
+        );
+        let err = AuthClient::new(base).login("e@x", "pw").unwrap_err();
+        seen(&rx);
+        match &err {
+            IdentityError::Gone(m) => assert!(m.contains("ZK sign-in is disabled"), "{m}"),
+            other => panic!("expected Gone, got {other:?}"),
+        }
+        assert!(err.to_string().contains("410"));
+    }
+
+    #[test]
+    fn html_page_is_named_not_a_bare_parse_error() {
+        // What spacechild.love answers for the old `/auth/*` paths.
+        let (base, rx) =
+            serve_once("200 OK", "text/html; charset=utf-8", "<!DOCTYPE html><html></html>");
+        let err = AuthClient::new(base).refresh("r1").unwrap_err();
+        seen(&rx);
+        match &err {
+            IdentityError::Parse(m) => assert!(m.contains("HTML page"), "{m}"),
+            other => panic!("expected Parse, got {other:?}"),
+        }
     }
 
     // -- Token store -----------------------------------------------------
