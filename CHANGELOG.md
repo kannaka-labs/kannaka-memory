@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.17.15] — 2026-12-06
+
+### `kannaka identity` signs in at spacechild.love directly (#1224)
+
+spacechild.love is now the one SpaceChild sign-in. `auth.spacechild.love` is only a proxy to it. The CLI now calls `https://spacechild.love/api/space-child-auth/{register,login,refresh,user}` instead of the proxy's `/auth/*` paths. `kannaka market` federation refreshes through the same client.
+
+`KANNAKA_AUTH_URL` still overrides the host. A value that already ends in `/api/space-child-auth` also works. An old override of `https://auth.spacechild.love` keeps working through the proxy for now.
+
+A route the service has retired (HTTP 410, as ZK sign-in now answers) shows the service's own message. The CLI never had a ZK login path. A web page returned where JSON was expected is named as such instead of a bare parse error.
+
+### The library builds without the `nats` feature (#1223)
+
+`cargo check --lib --no-default-features --features hrm,glyph,native-embed` failed with 7 errors from four ungated `crate::nats` calls in `openclaw.rs`. They are gated, with no-op twins when the feature is off. CI now checks that build. The default build is unchanged.
+
 ## [0.17.14] — 2026-12-05
 
 ### `kannaka restore-rows`: put removed memories back exactly as they were (#1221)
