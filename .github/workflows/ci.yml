@@ -114,6 +114,14 @@ jobs:
           cargo test --features bridge --lib hive_bridge::
           cargo build --features bridge --bins
 
+      - name: Library without the bus (no `nats` feature)
+        working-directory: kannaka-memory
+        # A consumer that must never reach the swarm (the SpaceChild lab,
+        # ADR-0001 there) depends on the library with default features off.
+        # Until this step existed, openclaw.rs referenced `crate::nats`
+        # unconditionally and that build did not compile.
+        run: cargo check --lib --no-default-features --features hrm,glyph,native-embed
+
       - name: Clippy
         working-directory: kannaka-memory
         # Scope to the lib + main bin. --all-targets pulls in the

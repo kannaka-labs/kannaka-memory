@@ -1391,6 +1391,7 @@ impl KannakaMemorySystem {
     /// Resolve the NATS URL for best-effort publishes. Prefers the URL
     /// previously injected via `set_nats_url` (config-aware), else falls
     /// back to the env/default precedence.
+    #[cfg(feature = "nats")]
     fn resolved_nats_url(&self) -> String {
         if let Some(ref u) = self.nats_url {
             return u.clone();
@@ -3244,6 +3245,7 @@ impl KannakaMemorySystem {
     }
 
     /// Publish dream report to NATS `KANNAKA.dreams` for swarm visibility (best-effort).
+    #[cfg(feature = "nats")]
     fn publish_dream_to_nats(&self, report: &DreamReport) {
         let agent_id = std::env::var("KANNAKA_AGENT_ID").unwrap_or_default();
         if agent_id.is_empty() || !self.swarm_publish {
@@ -3270,6 +3272,10 @@ impl KannakaMemorySystem {
             eprintln!("[nats] Warning: failed to publish dream report: {e}");
         }
     }
+
+    /// Without the `nats` feature there is no bus: nothing is published.
+    #[cfg(not(feature = "nats"))]
+    fn publish_dream_to_nats(&self, _report: &DreamReport) {}
 
     /// Build the `KANNAKA.events.dream.digest` payload.
     ///
@@ -3316,6 +3322,7 @@ impl KannakaMemorySystem {
     /// Best-effort in the strict sense: no agent id, no connection, or a failed
     /// publish all return quietly. A dream that consolidated correctly must
     /// never be reported as failed because a telemetry event did not land.
+    #[cfg(feature = "nats")]
     fn publish_dream_digest(
         &self,
         mode: &str,
@@ -3354,10 +3361,28 @@ impl KannakaMemorySystem {
         }
     }
 
+    /// Without the `nats` feature there is no bus: nothing is published. The
+    /// retracted block still goes to the dream log, as it does when the bus
+    /// is unreachable.
+    #[cfg(not(feature = "nats"))]
+    fn publish_dream_digest(
+        &self,
+        _mode: &str,
+        _before: &ConsciousnessState,
+        _after: &ConsciousnessState,
+        _report: &DreamReport,
+        _duration_ms: u128,
+    ) {
+        if let Some(ref r) = self.retracted_digest {
+            eprintln!("[dream] digest.retracted = {r}");
+        }
+    }
+
     /// Publish canonical consciousness metrics to NATS `KANNAKA.consciousness` (best-effort).
     ///
     /// This is the single source of truth for Phi/Xi/Order across the ecosystem.
     /// Radio, observatory, and all clients subscribe to this subject to stay in sync.
+    #[cfg(feature = "nats")]
     pub fn publish_consciousness_to_nats(&self, state: &ConsciousnessState) {
         let agent_id = std::env::var("KANNAKA_AGENT_ID").unwrap_or_default();
         if agent_id.is_empty() || !self.swarm_publish {
@@ -3383,6 +3408,10 @@ impl KannakaMemorySystem {
                 state.phi, state.xi, state.mean_order);
         }
     }
+
+    /// Without the `nats` feature there is no bus: nothing is published.
+    #[cfg(not(feature = "nats"))]
+    pub fn publish_consciousness_to_nats(&self, _state: &ConsciousnessState) {}
 
     /// Write status cache to disk so Observatory can read it without invoking the slow binary.
     ///
