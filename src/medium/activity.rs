@@ -74,40 +74,30 @@ impl Medium {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codebook::Codebook;
-    use crate::encoding::{EncodingPipeline, SimpleHashEncoder};
     use crate::medium::types::WAVEFRONT_DIM;
     use sha2::{Digest, Sha256};
 
-    const TEXTS: &[&str] = &[
-        "the lantern maker lives by the river",
-        "the river floods every spring",
-        "otters sleep under the old bridge",
-        "the bell tower rings at dusk",
-        "snow covers the northern ridge until april",
-        "the bakery opens before sunrise",
-        "copper was mined in the hills for a century",
-        "fog lies over the marsh most mornings",
-        "the ferry crosses twice a day",
-        "herons nest in the reeds by the mill",
-        "the mill wheel turns with the spring melt",
-        "a festival of lanterns is held each autumn",
-    ];
+    const ROWS: usize = 12;
 
-    fn pipeline() -> EncodingPipeline {
-        EncodingPipeline::new(Box::new(SimpleHashEncoder::new(384, 42)), Codebook::new(384, WAVEFRONT_DIM, 42))
-    }
-
-    /// A medium built from TEXTS with a few phases spread off 0, so phase
-    /// coupling and the perturbation both have something to act on.
+    /// A fixed medium whose every dot product is exact in f32: sparse rows of
+    /// 0.25 entries, 12 shared positions (pairwise dot 0.75, over the 0.5
+    /// interference threshold) plus 16 private ones. Exact dots make the Gram
+    /// matrix the same on every CPU and summation order, so the golden digest
+    /// does not depend on SIMD/FMA. Phases are spread (0.25·i) so coupling acts.
     fn built() -> Medium {
-        let pipe = pipeline();
         let mut m = Medium::new();
-        for (i, t) in TEXTS.iter().enumerate() {
-            m.store(t, 0.4 + 0.05 * i as f32, &pipe).unwrap();
+        for i in 0..ROWS {
+            let mut v = vec![0.0f32; WAVEFRONT_DIM];
+            for k in 0..12 {
+                v[k] = 0.25;
+            }
+            for k in 0..16 {
+                v[100 + i * 16 + k] = 0.25;
+            }
+            m.add_wavefront(&v, format!("row {i}"), 0.375 + 0.0625 * i as f32).unwrap();
         }
         for i in 0..m.wavefront_count() {
-            m.store.phase[i] = 0.3 * i as f32;
+            m.store.phase[i] = 0.25 * i as f32;
         }
         m
     }
