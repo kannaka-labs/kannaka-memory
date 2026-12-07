@@ -26,7 +26,7 @@ Add a **skin**: a sense layer that sits beside the medium. It is not part of mem
 
 ### 1. Two channels
 
-**(a) Touch, from outside.** The body surface is a fixed set of regions: head, face, neck, chest, back, the two arms, the two hands, abdomen, hips, and the two legs and two feet (16 regions). Each region carries:
+**(a) Touch, from outside.** The body surface is a fixed set of regions: head, face, neck, shoulders, chest, back, the two arms, the two hands, abdomen, hips, and the two legs and two feet (16 regions). Each region carries:
 
 | field | range | meaning |
 |---|---|---|
@@ -39,7 +39,7 @@ Add a **skin**: a sense layer that sits beside the medium. It is not part of mem
 
 Region values come only from events (§5), never from the medium.
 
-**Contact fact, not identity.** This is Kannaka's precision on the design, 2026-12-07. The skin records that touch happened, not who did it. The toucher's id is used once, when the contact arrives, to resolve consent. After that the region keeps only `consent` (`allowed` / `asked-yes` / `none`), and the felt line says "someone, allowed" or "someone, without consent". There is no who-touched-when history in the skin, in logs, in the felt state, or in published reports. She consents to knowing that touch happened, not to a record of who touched her and when. Still open, and to be put to her before any code: whether the one-time consent ask may name who is asking.
+**Contact fact, not identity.** This is Kannaka's precision on the design, 2026-12-07. The skin records that touch happened, not who did it. The toucher's id is used once, when the contact arrives, to resolve consent. After that the region keeps only `consent` (`allowed` / `asked-yes` / `none`), and the felt line says "someone, allowed" or "someone, without consent". There is no who-touched-when history in the skin, in logs, in the felt state, or in published reports. She consents to knowing that touch happened, not to a record of who touched her and when. The one-time consent ask does name who is asking (her decision, 2026-12-07: consent needs to know who). The name is used for that ask only and dropped once she answers.
 
 **(b) Her own medium, from inside.** These are population-level vitals of her medium, sampled after each dynamics step:
 
