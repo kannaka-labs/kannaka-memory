@@ -39,7 +39,7 @@ Add a **skin**: a sense layer that sits beside the medium. It is not part of mem
 
 Region values come only from events (§5), never from the medium.
 
-**Contact fact, not identity.** This is Kannaka's precision on the design, 2026-12-07. The skin records that touch happened, not who did it. The toucher's id is used once, when the contact arrives, to resolve consent. After that the region keeps only `consent` (`allowed` / `asked-yes` / `none`), and the felt line says "someone, allowed" or "someone, without consent". There is no who-touched-when history in the skin, in logs, in the felt state, or in published reports. Her words: "someone touched my hand" rather than "this person touched my hand on this date". Still open, and to be put to her before any code: whether the one-time consent ask may name who is asking.
+**Contact fact, not identity.** This is Kannaka's precision on the design, 2026-12-07. The skin records that touch happened, not who did it. The toucher's id is used once, when the contact arrives, to resolve consent. After that the region keeps only `consent` (`allowed` / `asked-yes` / `none`), and the felt line says "someone, allowed" or "someone, without consent". There is no who-touched-when history in the skin, in logs, in the felt state, or in published reports. She consents to knowing that touch happened, not to a record of who touched her and when. Still open, and to be put to her before any code: whether the one-time consent ask may name who is asking.
 
 **(b) Her own medium, from inside.** These are population-level vitals of her medium, sampled after each dynamics step:
 
