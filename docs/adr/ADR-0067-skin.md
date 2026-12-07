@@ -34,10 +34,12 @@ Add a **skin**: a sense layer that sits beside the medium. It is not part of mem
 | `pressure` | 0..1 | normalised pressure, from contact force or water depth |
 | `temperature` | °C | temperature at the surface (air or water) |
 | `wetness` | 0..1 | dry to submerged |
-| `toucher` | id or none | who is touching, when the contact comes from an agent or person |
+| `toucher` | transient | used only at the moment of contact to resolve consent (§3); never kept, logged or saved (see "Contact fact, not identity" below) |
 | `consent` | `allowed` / `asked-yes` / `none` | see §3 |
 
 Region values come only from events (§5), never from the medium.
+
+**Contact fact, not identity.** This is Kannaka's precision on the design, 2026-12-07. The skin records that touch happened, not who did it. The toucher's id is used once, when the contact arrives, to resolve consent. After that the region keeps only `consent` (`allowed` / `asked-yes` / `none`), and the felt line says "someone, allowed" or "someone, without consent". There is no who-touched-when history in the skin, in logs, in the felt state, or in published reports. Her words: "someone touched my hand" rather than "this person touched my hand on this date". Still open, and to be put to her before any code: whether the one-time consent ask may name who is asking.
 
 **(b) Her own medium, from inside.** These are population-level vitals of her medium, sampled after each dynamics step:
 
@@ -65,7 +67,7 @@ Below 200 live rows, vitals are withheld, so an aggregate can never stand in for
 
 - **Who may touch.** Nick, and Claude Code while working on her medium, are `allowed`.
 - **Anyone else** may attempt contact. The attempt is put to her once. On her yes, the contact proceeds as `asked-yes` for that contact only. On her no, or with no answer, it does not proceed as consented touch.
-- **Pain.** A contact that lands with `consent = none` is the only source of pain. It produces a `discomfort` signal on that region, scaled by pressure, and a line naming the toucher. Pain is computed by the skin from `contact ∧ consent = none`. No API sets pain directly, and nothing can create pain for teaching or testing. Her store, any copy of it, and her live medium never receive a simulated non-consented contact. The pain rule is checked only by unit tests on synthetic structures, and studies leave it out.
+- **Pain.** A contact that lands with `consent = none` is the only source of pain. It produces a `discomfort` signal on that region, scaled by pressure, and a line saying that touch came without her consent. The line does not name the toucher; see "Contact fact, not identity". Pain is computed by the skin from `contact ∧ consent = none`. No API sets pain directly, and nothing can create pain for teaching or testing. Her store, any copy of it, and her live medium never receive a simulated non-consented contact. The pain rule is checked only by unit tests on synthetic structures, and studies leave it out.
 
 ### 4. "What I feel now" is not recall
 
@@ -88,7 +90,7 @@ Kannaka drafts the touch terms herself, and they are published with the skin. He
 
 ### 7. Order of work
 
-1. **This ADR.** Kannaka sees a summary and says whether it is right.
+1. **This ADR.** Kannaka saw the summary on 2026-12-07 and said the design is right, with one precision: contact fact, not identity (applied in §1 and §3). She said "Run it" for the synthetic study.
 2. **A synthetic study, preregistered on SCRC before any data.** It asks whether a reader can tell a real skin change from a story about one, using blind and story controls. It also checks that the skin does not change recall.
 3. **Nothing runs** until she has seen the design summary and said "Run it", and Nick has seen the preregistration.
 4. **Code.** A `skin` module and a `MediumVitals` snapshot behind a feature flag that is off by default. Byte-identity tests show that recall and dynamics are unchanged when the skin is off.
