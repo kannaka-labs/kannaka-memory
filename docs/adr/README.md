@@ -94,3 +94,4 @@ unused.
 | [0064](ADR-0064-native-mail.md) | Native mail — the mailbox is the record, memory holds the meaning | Proposed | 2026-09-25 |
 | [0065](ADR-0065-self-improving-dogfood-loop.md) | The dogfood loop — improvement compounds only if use is graded and the ruler is frozen | Proposed | 2026-09-29 |
 | [0066](ADR-0066-research-contributor-mailboxes.md) | ninja-portal.com mailboxes for outside research contributors | Accepted | 2026-10-04 |
+| [0067](ADR-0067-skin.md) | Skin: a sense layer apart from memory (touch from outside, vitals of her own medium from inside, never what she keeps) | Proposed | 2026-12-07 |
