@@ -3486,15 +3486,16 @@ fn run_experiment_l5_session(params: &Params) {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(7);
-    // K=2.0 confirmed optimal post-plumbing-fix (Jul 12 2026 K-sweep re-run against
-    // b60f757 normalization): transfer=0.938 at K=2.0 vs 0.866 at K=3.0 and 0.803 at
-    // K=1.5. The prior K=0.5 default was carried over from a pre-plumbing K-sweep and
-    // measured against stage_sync silently ignoring params.kuramoto_*. KURAMOTO_COUPLING
-    // env var still overrides.
+    // K=5.0 confirmed optimal post-prune-fix (2026-12-07 K-sweep under fixed
+    // gentle-prune dynamics): fitness 0.266 at K=5.0 vs 0.276 at K=2.0 (3-trial,
+    // DRIVE_A=0.1 DRIVE_SCOPE=all). transfer_score 0.195 vs 0.090. Prior K=2.0
+    // optimum (Jul 12 2026) was under buggy per-pair prune; that result is invalid
+    // for the Dec-3-fixed dynamics where memories survive a full dream.
+    // KURAMOTO_COUPLING env var still overrides.
     l5_params.kuramoto_coupling = std::env::var("KURAMOTO_COUPLING")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(2.0);
+        .unwrap_or(5.0);
     // DREAM_GRAVITY=0.35 confirmed optimal (Jul 31 2026 notes): the pre-dream phase
     // topology gets weighted 0.35× toward the attractor's phase-neighbors, reinforcing
     // B_primed vs B_naive transfer distinction. DREAM_GRAVITY env var still overrides.
