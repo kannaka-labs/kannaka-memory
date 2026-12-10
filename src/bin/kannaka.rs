@@ -3291,6 +3291,14 @@ fn main() {
                     // on this path. The URL is the one `set_nats_url` gave the
                     // system above; #1057 reuses the connection the save's
                     // remember event already opened rather than dialling twice.
+                    //
+                    // `[events] memory_new` (env KANNAKA_EVENTS_MEMORY_NEW,
+                    // folded into cfg) decides what of the memory leaves:
+                    // `ids` sends its id and the counts, no text, no vector,
+                    // no signature; `off` sends nothing.
+                    let memory_new_level =
+                        kannaka_memory::memory_new::MemoryNewLevel::from_configured(&cfg.events.memory_new);
+                    let announce = memory_new_level != kannaka_memory::memory_new::MemoryNewLevel::Off;
                     if let Some(transport) = sys.event_transport() {
                         if let Ok(Some(mem)) = sys.engine.store.get(&id) {
                             let agent_id = &cfg.agent.id;
@@ -3310,8 +3318,13 @@ fn main() {
                             // (additive; lets peers running the corroboration gate
                             // verify + accrue). Best-effort — a key error just omits
                             // the signature (dormant peers ignore it anyway).
-                            let prov_sig = kannaka_memory::provenance::node_signing_key(&data_dir())
-                                .ok()
+                            // Made only when the text goes too: the signature
+                            // is over the text, and at `ids` it is not sent.
+                            let sends_text =
+                                memory_new_level == kannaka_memory::memory_new::MemoryNewLevel::Content;
+                            let prov_sig = sends_text
+                                .then(|| kannaka_memory::provenance::node_signing_key(&data_dir()).ok())
+                                .flatten()
                                 .map(|seed| {
                                     let nonce = *uuid::Uuid::new_v4().as_bytes();
                                     let ts = kannaka_memory::provenance::now_ms();
@@ -3328,6 +3341,7 @@ fn main() {
                                     )
                                 });
                             if let Err(e) = transport.publish_memory_new_with_counts(
+                                memory_new_level,
                                 mem,
                                 agent_id,
                                 total_mems,
@@ -3340,9 +3354,13 @@ fn main() {
                                 if !matches!(e, kannaka_memory::nats::NatsError::DeniedAgain(_)) {
                                     eprintln!("[nats] Warning: failed to publish memory sync: {e}");
                                 }
-                            } else {
+                            } else if sends_text {
                                 eprintln!(
                                     "[nats] Published memory {id} to swarm (mems={total_mems} clusters={cluster_count})"
+                                );
+                            } else if announce {
+                                eprintln!(
+                                    "[nats] Announced memory {id} to swarm by id only, its text stays here (mems={total_mems} clusters={cluster_count}); to send the text to peers: kannaka config set events.memory_new content"
                                 );
                             }
 
@@ -7259,6 +7277,15 @@ fn main() {
                                                 eprintln!("[sync] Failed to deserialize memory from {}: {}", kannaka_memory::sanitize_display(source_agent), e);
                                             }
                                         }
+                                    } else if let Some(announced) = kannaka_memory::memory_new::announced_id(&json) {
+                                        // The sender announces by id only
+                                        // (`[events] memory_new = "ids"`): there
+                                        // is no memory in it to import.
+                                        eprintln!(
+                                            "[sync] {} announced memory {} by id only; nothing to import",
+                                            kannaka_memory::sanitize_display(source_agent),
+                                            kannaka_memory::sanitize_display(announced)
+                                        );
                                     }
                                 }
                             }

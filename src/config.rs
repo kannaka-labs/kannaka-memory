@@ -73,6 +73,15 @@ pub struct EventsConfig {
     /// `KANNAKA_EVENTS_FORGET`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub forget: String,
+    /// `memory_new = "off" | "ids" | "content"` for `KANNAKA.memory.new`,
+    /// which `kannaka remember` publishes on a node that publishes to the
+    /// swarm. Empty (the default) means
+    /// [`crate::memory_new::MemoryNewLevel::DEFAULT`]. At `ids` the memory's
+    /// id and the counts leave the node and nothing of the memory does; a
+    /// peer's `--auto-sync` then has nothing to import. Env override:
+    /// `KANNAKA_EVENTS_MEMORY_NEW`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_new: String,
 }
 
 /// Text-encoder selection for the HRM pipeline.
@@ -975,6 +984,7 @@ impl KannakaConfig {
         if let Ok(v) = std::env::var("KANNAKA_NATS_URL") { self.swarm.nats_url = v; }
         if let Ok(v) = std::env::var(crate::remember_events::RememberLevel::ENV) { self.events.remember = v; }
         if let Ok(v) = std::env::var(crate::forget_events::ForgetLevel::ENV) { self.events.forget = v; }
+        if let Ok(v) = std::env::var(crate::memory_new::MemoryNewLevel::ENV) { self.events.memory_new = v; }
         if let Ok(v) = std::env::var("OLLAMA_URL") { self.llm.base_url = v; }
         // Constellation + GhostSignals endpoint overrides (#98). The
         // config module advertises env-var precedence for these and

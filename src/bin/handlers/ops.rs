@@ -126,6 +126,7 @@ pub(crate) fn handle_config(cfg: &KannakaConfig, args: &[String]) {
                     eprintln!("      triage.enabled, triage.redundancy, triage.min_amplitude,");
                     eprintln!("      triage.min_age_hours, triage.max_evict, triage.xi_trigger,");
                     eprintln!("      events.remember (off|ids|content|default), events.forget (off|ids)");
+                    eprintln!("      events.memory_new (off|ids|content|default)");
                     eprintln!();
                     eprintln!("Booleans accept: true/false, 1/0, yes/no, on/off (case-insensitive).");
                     process::exit(1);
@@ -263,6 +264,17 @@ pub(crate) fn handle_config(cfg: &KannakaConfig, args: &[String]) {
                     match kannaka_memory::forget_events::ForgetLevel::parse(value) {
                         Ok(kannaka_memory::forget_events::ForgetLevel::Ids) => new_cfg.events.forget.clear(),
                         Ok(level) => new_cfg.events.forget = level.as_str().to_string(),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                // What `KANNAKA.memory.new` carries (off|ids|content|default).
+                "events.memory_new" => {
+                    match kannaka_memory::memory_new::MemoryNewLevel::parse(value) {
+                        Ok(Some(level)) => new_cfg.events.memory_new = level.as_str().to_string(),
+                        Ok(None) => new_cfg.events.memory_new.clear(),
                         Err(e) => {
                             eprintln!("{e}");
                             process::exit(1);
