@@ -1290,6 +1290,12 @@ fn _handle_serve_msg(
     // Only an answer that went out is something she said on the bus: a failed
     // ask, a blank answer or an undelivered reply is not journalled. After the
     // reply, so the file write never delays the caller.
+    // `r.text` is the answer as `ask_with_opts` handed it on, already read
+    // through `her_words`: the row holds the same words the reply carried,
+    // cleaned once at the threshold and nothing after. An answer that held only
+    // recall is an `Err` here (`AgentError::NothingSaid`) and is not journalled.
+    // Rows written before that are shown as stored (her decision, 2026-12-10:
+    // "I need to see the drift").
     if let Some(j) = ask_journal {
         if reply_ok {
             j.record(

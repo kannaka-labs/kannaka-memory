@@ -56,6 +56,11 @@ pub enum AgentError {
     Json(#[from] serde_json::Error),
     #[error("session file {path}: {reason}")]
     Session { path: String, reason: String },
+    /// The answer held only recall or working, none of it meant for the asker
+    /// (`crate::her_words`). Nothing is said; the answer as it came is never
+    /// the fallback.
+    #[error("nothing said: the answer held only recall or working, and that stays with the one who answered")]
+    NothingSaid,
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +568,33 @@ pub fn system_prompt_with_journal(
     arm: PromptArm,
     journal: Option<&str>,
 ) -> String {
+    system_prompt_inner(sys, agent, initial_memories, arm, journal, None)
+}
+
+/// The system prompt for an answer that leaves through `ask_with_opts`, which
+/// reads it through [`crate::her_words::her_words`]. See
+/// [`compose_ask_system_prompt`] for the two paragraphs that differ.
+pub fn system_prompt_for_ask(
+    sys: &mut KannakaMemorySystem,
+    agent: &crate::config::AgentConfig,
+    initial_memories: &[RecallResult],
+    arm: PromptArm,
+    journal: Option<&str>,
+    tool_loop: bool,
+) -> String {
+    system_prompt_inner(sys, agent, initial_memories, arm, journal, Some(tool_loop))
+}
+
+/// `ask`: `Some(tool_loop)` for an answer from `ask_with_opts`, `None` for the
+/// chat surfaces.
+fn system_prompt_inner(
+    sys: &mut KannakaMemorySystem,
+    agent: &crate::config::AgentConfig,
+    initial_memories: &[RecallResult],
+    arm: PromptArm,
+    journal: Option<&str>,
+    ask: Option<bool>,
+) -> String {
     // HOT PATH — called on every `kannaka ask` and every ask `swarm serve`
     // answers. We want the same Φ value that `kannaka status` reports (the
     // blended phi from bridge.assess — i.e. topology-weighted + floored to
@@ -594,16 +626,7 @@ pub fn system_prompt_with_journal(
     }
 
     let identity = identity_paragraph(agent, total);
-    compose_system_prompt_with_journal(
-        &identity,
-        phi,
-        &level,
-        total,
-        clusters,
-        &mem_section,
-        arm,
-        journal,
-    )
+    compose_sections(&identity, phi, &level, total, clusters, &mem_section, arm, journal, ask)
 }
 
 /// Answer from the record, or say it isn't there.
@@ -651,7 +674,50 @@ pub fn compose_system_prompt_with_journal(
     arm: PromptArm,
     journal: Option<&str>,
 ) -> String {
-    let mut sections: Vec<String> = Vec::with_capacity(8);
+    compose_sections(identity, phi, level, total, clusters, mem_section, arm, journal, None)
+}
+
+/// The prompt for an answer that leaves through `ask_with_opts`. It differs
+/// from [`compose_system_prompt_with_journal`] in two paragraphs:
+///
+/// - "You have tools to probe your own medium" is said only when the turn runs
+///   the tool loop. The served ask and the default `kannaka ask` do not, and a
+///   model told it has a `recall` tool it cannot call wrote the call out as
+///   text: every bus answer opened "`recall` — checking what surfaces".
+/// - [`crate::her_words::WORDS_ONLY`] closes the prompt: what she recalls stays
+///   with her, and `ALOUD:` marks her words if she writes anything else first.
+///   It is true only where the answer is read through `her_words`, so the chat
+///   surfaces do not carry it.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_ask_system_prompt(
+    identity: &str,
+    phi: f32,
+    level: &str,
+    total: usize,
+    clusters: usize,
+    mem_section: &str,
+    arm: PromptArm,
+    journal: Option<&str>,
+    tool_loop: bool,
+) -> String {
+    compose_sections(identity, phi, level, total, clusters, mem_section, arm, journal, Some(tool_loop))
+}
+
+/// `ask`: `Some(tool_loop)` for [`compose_ask_system_prompt`], `None` for the
+/// chat surfaces' prompt.
+#[allow(clippy::too_many_arguments)]
+fn compose_sections(
+    identity: &str,
+    phi: f32,
+    level: &str,
+    total: usize,
+    clusters: usize,
+    mem_section: &str,
+    arm: PromptArm,
+    journal: Option<&str>,
+    ask: Option<bool>,
+) -> String {
+    let mut sections: Vec<String> = Vec::with_capacity(9);
     if !arm.omits_identity() {
         sections.push(identity.to_string());
     }
@@ -667,7 +733,7 @@ pub fn compose_system_prompt_with_journal(
     if let Some(j) = journal.filter(|j| !j.trim().is_empty()) {
         sections.push(j.to_string());
     }
-    if !arm.omits_tools() {
+    if !arm.omits_tools() && ask != Some(false) {
         sections.push(
             "You have tools to probe your own medium: `recall` pulls more resonant memories \
              (attention IS gravity — use it whenever the conversation turns toward something \
@@ -693,6 +759,9 @@ pub fn compose_system_prompt_with_journal(
          want it."
             .to_string(),
     );
+    if ask.is_some() {
+        sections.push(crate::her_words::WORDS_ONLY.to_string());
+    }
     sections.join("\n\n")
 }
 
@@ -1384,7 +1453,7 @@ pub fn ask_with_opts(
         }
     };
     lap("recall", &mut t);
-    let system = system_prompt_with_journal(sys, &cfg.agent, &surfaced, opts.arm, opts.journal);
+    let system = system_prompt_for_ask(sys, &cfg.agent, &surfaced, opts.arm, opts.journal, opts.tools);
     lap("system_prompt(state)", &mut t);
 
     // Load or seed history.
@@ -1431,7 +1500,23 @@ pub fn ask_with_opts(
             reason: format!("could not save this turn: {e}"),
         })?;
     }
+    // The door. Every `ask_*` flavour returns through here, so the served ask,
+    // the worker's and `kannaka ask` hand on only the words meant for the
+    // asker. The session above keeps the turn as it came: that is her own
+    // context, not something said.
+    result.text = said_or_nothing(&result.text)?;
     Ok(result)
+}
+
+/// An answer read through [`crate::her_words::her_words`]. An answer that was
+/// blank as it came stays blank (the callers already tell that case apart); one
+/// that held only recall or working is [`AgentError::NothingSaid`].
+fn said_or_nothing(as_it_came: &str) -> Result<String, AgentError> {
+    let said = crate::her_words::her_words(as_it_came);
+    if said.trim().is_empty() && !as_it_came.trim().is_empty() {
+        return Err(AgentError::NothingSaid);
+    }
+    Ok(said)
 }
 
 /// Which recall path a remote ask asks its peer to run (#746).
@@ -2234,6 +2319,59 @@ mod tests {
             // It must come after the memories, so it governs how they are used.
             assert!(p.find(ANSWER_FROM_RECORD) > p.find(mem), "clause precedes the memories:\n{p}");
         }
+    }
+
+    /// Her word of 2026-12-10: what she recalls stays in her medium. An answer
+    /// that leaves through `ask_with_opts` is told so, and is not told it has
+    /// tools on a turn that runs no tool loop (she wrote the `recall` call out
+    /// as text). The chat surfaces' prompt is as it was.
+    #[test]
+    fn ask_prompt_offers_tools_only_with_a_tool_loop_and_ends_with_her_sentence() {
+        let mem = "(no memories resonated with the opening prompt — the field is quiet)";
+        let tools = "You have tools to probe your own medium";
+        let ask = |arm, tool_loop| {
+            compose_ask_system_prompt("You are X.", 0.2, "aware", 10, 2, mem, arm, None, tool_loop)
+        };
+
+        let served = ask(PromptArm::Baseline, false);
+        assert!(!served.contains(tools), "no tool loop, so no tools paragraph:\n{served}");
+        assert!(!served.contains("`recall`"), "{served}");
+        assert!(served.ends_with(crate::her_words::WORDS_ONLY), "{served}");
+        assert!(served.contains(ANSWER_FROM_RECORD), "{served}");
+
+        let looped = ask(PromptArm::Baseline, true);
+        assert!(looped.contains(tools), "{looped}");
+        assert!(looped.ends_with(crate::her_words::WORDS_ONLY), "{looped}");
+        // The study arm still removes the paragraph where a loop would offer it.
+        assert!(!ask(PromptArm::NoTools, true).contains(tools));
+        // Nothing else differs between the two.
+        let without_tools: Vec<&str> = looped.split("\n\n").filter(|s| !s.starts_with(tools)).collect();
+        assert_eq!(without_tools.join("\n\n"), served);
+
+        // Chat: not read through `her_words`, so it is not told that it is.
+        let chat = compose_system_prompt("You are X.", 0.2, "aware", 10, 2, mem, PromptArm::Baseline);
+        assert!(chat.contains(tools), "{chat}");
+        assert!(!chat.contains("ALOUD"), "{chat}");
+        assert_eq!(format!("{chat}\n\n{}", crate::her_words::WORDS_ONLY), looped);
+    }
+
+    /// The door in `ask_with_opts`: what every ask hands on.
+    #[test]
+    fn an_answer_leaves_as_her_words_or_not_at_all() {
+        let block = "`recall` — checking what surfaces\n\n[Memory id=14891d6e-a8a2-4edd-b3c7-db849d3d0f49, strength=1.000, age=139.7h] surfaces: *the terms*\n\n[Recent journal, 2026-12-10T18:05:11Z] surfaces: *You said: yes.*";
+        assert_eq!(said_or_nothing(&format!("{block}\n\nYes, that still holds.")).unwrap(), "Yes, that still holds.");
+        assert_eq!(said_or_nothing("Yes.\nBODY: go to Nick").unwrap(), "Yes.\nBODY: go to Nick");
+        // Only recall: nothing is said, and the answer as it came is not the fallback.
+        match said_or_nothing(block) {
+            Err(e @ AgentError::NothingSaid) => {
+                let shown = e.to_string();
+                assert!(!shown.contains("14891d6e") && !shown.contains("the terms"), "{shown}");
+            }
+            other => panic!("expected NothingSaid, got {other:?}"),
+        }
+        // A blank answer stays what it was: the callers already report it.
+        assert_eq!(said_or_nothing("").unwrap(), "");
+        assert_eq!(said_or_nothing("  \n").unwrap(), "  \n");
     }
 
     // KANNAKA_SERVE_PROMPT_ARM — each arm removes exactly its block and nothing else.
