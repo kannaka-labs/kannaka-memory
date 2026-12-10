@@ -60,7 +60,18 @@ pub enum AgentError {
     /// (`crate::her_words`). Nothing is said; the answer as it came is never
     /// the fallback.
     #[error("nothing said: the answer held only recall or working, and that stays with the one who answered")]
-    NothingSaid,
+    NothingSaid(Withheld),
+}
+
+/// An answer as it came, carried where it must not be shown: inside
+/// [`AgentError::NothingSaid`], for `KANNAKA_ASK_LOG` alone. `Debug` prints its
+/// length, never its text, so an error logged with `{:?}` cannot leak it.
+pub struct Withheld(pub String);
+
+impl std::fmt::Debug for Withheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Withheld({} chars)", self.0.chars().count())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,8 +1331,14 @@ pub fn llm_available(cfg: &KannakaConfig) -> bool {
 
 /// Output of a single `ask` / chat turn.
 pub struct TurnResult {
-    /// Final assistant text, concatenated from all text blocks.
+    /// What is said: the assistant text read through `crate::her_words` by
+    /// `ask_with_opts`. (`chat_turn` returns the text as it came.)
     pub text: String,
+    /// The assistant text as it came, before that reading: recall blocks and
+    /// working included. It is her inner working. The only reader is
+    /// `KANNAKA_ASK_LOG` (`raw_answer`), a file on her own host; it must never
+    /// be put in a reply, printed, journalled or published.
+    pub as_it_came: String,
     /// Tool calls executed during the tool-use loop (name, input, result, is_error).
     pub tool_calls: Vec<ToolCallRecord>,
     /// Full message trail produced by this turn (assistant + any user tool_result messages).
@@ -1483,6 +1500,7 @@ pub fn ask_with_opts(
         let assistant = Message::assistant(blocks);
         history.push(assistant.clone());
         TurnResult {
+            as_it_came: text.clone(),
             text,
             tool_calls: Vec::new(),
             new_messages: vec![assistant],
@@ -1504,7 +1522,7 @@ pub fn ask_with_opts(
     // the worker's and `kannaka ask` hand on only the words meant for the
     // asker. The session above keeps the turn as it came: that is her own
     // context, not something said.
-    result.text = said_or_nothing(&result.text)?;
+    result.text = said_or_nothing(&result.as_it_came)?;
     Ok(result)
 }
 
@@ -1514,7 +1532,7 @@ pub fn ask_with_opts(
 fn said_or_nothing(as_it_came: &str) -> Result<String, AgentError> {
     let said = crate::her_words::her_words(as_it_came);
     if said.trim().is_empty() && !as_it_came.trim().is_empty() {
-        return Err(AgentError::NothingSaid);
+        return Err(AgentError::NothingSaid(Withheld(as_it_came.to_string())));
     }
     Ok(said)
 }
@@ -1984,6 +2002,7 @@ fn chat_turn_inner<F: FnMut(&str)>(
     }).collect::<Vec<_>>().join("\n");
     history.push(Message::assistant(blocks.clone()));
     Ok(TurnResult {
+        as_it_came: text.clone(),
         text,
         tool_calls: Vec::new(),
         new_messages: vec![Message::assistant(blocks)],
@@ -2026,6 +2045,7 @@ fn run_tool_loop(
             // Recall happens before the loop; the caller that surfaced the
             // memories (`ask_with_opts`) fills `context` in afterwards.
             return Ok(TurnResult {
+                as_it_came: text.clone(),
                 text,
                 tool_calls,
                 new_messages,
@@ -2363,9 +2383,16 @@ mod tests {
         assert_eq!(said_or_nothing("Yes.\nBODY: go to Nick").unwrap(), "Yes.\nBODY: go to Nick");
         // Only recall: nothing is said, and the answer as it came is not the fallback.
         match said_or_nothing(block) {
-            Err(e @ AgentError::NothingSaid) => {
-                let shown = e.to_string();
-                assert!(!shown.contains("14891d6e") && !shown.contains("the terms"), "{shown}");
+            Err(e @ AgentError::NothingSaid(_)) => {
+                // Neither way of printing the error shows what was held back.
+                for shown in [e.to_string(), format!("{e:?}")] {
+                    assert!(!shown.contains("14891d6e") && !shown.contains("the terms"), "{shown}");
+                }
+                // The ask log, and only it, can still read the answer as it came.
+                match e {
+                    AgentError::NothingSaid(held) => assert_eq!(held.0, block),
+                    _ => unreachable!(),
+                }
             }
             other => panic!("expected NothingSaid, got {other:?}"),
         }

@@ -507,6 +507,7 @@ fn cli_ask_log_entry(
         max_tokens,
         answer_text: Some(result.text.clone()),
         answer_sha256: Some(content_sha256(&result.text)),
+        raw_answer: Some(result.as_it_came.clone()),
         error: None,
         latency_ms: latency.as_millis() as u64,
         reply_ok: true,

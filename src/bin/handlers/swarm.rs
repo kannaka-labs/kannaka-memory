@@ -1313,14 +1313,13 @@ fn _handle_serve_msg(
     // and only when the log is on — `None` leaves the path above as it was.
     if let Some(log) = ask_log {
         let latency_ms = started.elapsed().as_millis() as u64;
-        let (answer_text, answer_sha256, error, context) = match &result {
-            Ok(r) => (
-                Some(r.text.clone()),
-                Some(kannaka_memory::remember_events::content_sha256(&r.text)),
-                None,
-                kannaka_memory::ask_log::context_from(&r.context),
-            ),
-            Err(e) => (None, None, Some(format!("{e}")), Vec::new()),
+        // `raw_answer` is the model's text before `her_words`: her inner
+        // working, for this file on her own host and nowhere else.
+        let kannaka_memory::ask_log::AnswerFields { answer_text, answer_sha256, raw_answer, error } =
+            kannaka_memory::ask_log::AnswerFields::from_outcome(&result);
+        let context = match &result {
+            Ok(r) => kannaka_memory::ask_log::context_from(&r.context),
+            Err(_) => Vec::new(),
         };
         // Config-only, no network: the same resolution the ask itself used.
         let client = kannaka_memory::agent::client_from_config(cfg).ok();
@@ -1362,6 +1361,7 @@ fn _handle_serve_msg(
             max_tokens,
             answer_text,
             answer_sha256,
+            raw_answer,
             error,
             latency_ms,
             reply_ok,
