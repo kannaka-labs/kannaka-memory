@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -589,14 +589,181 @@ fn parse_nats_url(url: &str) -> Result<(String, u16, Option<(String, String)>), 
 /// Generate a unique inbox subject. Combines pid, a random uuid, and a
 /// timestamp so two processes (or two threads in one process) starting a
 /// request in the same instant cannot collide and cross-read replies.
+///
+/// The first token is `_INBOX` unless [`INBOX_PREFIX_ENV`] names another
+/// prefix and the broker accepted it: see [`inbox_prefix_from`].
 fn new_inbox(tag: &str) -> String {
+    new_inbox_under(&inbox_prefix_now(), tag)
+}
+
+/// Env: the first token of this process's reply inboxes, in place of `_INBOX`.
+///
+/// On a broker where every user may subscribe to `_INBOX.>`, any user can
+/// hear every other user's replies. Giving each user its own first token
+/// (`_INBOX_<user>`) lets the broker allow each user only its own.
+///
+/// - unset or empty: `_INBOX`, as always;
+/// - `user`: `_INBOX_<NATS_USER>`, or `_INBOX_anon` when `NATS_USER` is unset;
+/// - anything else: used as written, and must be `_INBOX_` followed by 1 to
+///   64 of `A-Z a-z 0-9 _ -`.
+///
+/// Off by default. A node only switches when this is set, and a serving node
+/// must already accept the new shape ([`crate::serve_guard::is_valid_reply_inbox`])
+/// before any requester does.
+pub const INBOX_PREFIX_ENV: &str = "KANNAKA_NATS_INBOX_PREFIX";
+
+/// The prefix every NATS client uses unless told otherwise.
+pub const DEFAULT_INBOX_PREFIX: &str = "_INBOX";
+
+const INBOX_PREFIX_UNCHECKED: u8 = 0;
+const INBOX_PREFIX_ACCEPTED: u8 = 1;
+const INBOX_PREFIX_REFUSED: u8 = 2;
+
+/// What the broker said, once per process, about a subscription under the
+/// configured prefix. See [`check_inbox_prefix`].
+static INBOX_PREFIX_STATE: AtomicU8 = AtomicU8::new(INBOX_PREFIX_UNCHECKED);
+
+fn inbox_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The inbox prefix a value of [`INBOX_PREFIX_ENV`] asks for, given the
+/// connection's NATS user. `Ok(None)` when none is asked for.
+pub fn inbox_prefix_from(value: Option<&str>, nats_user: Option<&str>) -> Result<Option<String>, String> {
+    let value = value.unwrap_or("").trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value == "user" {
+        let user = nats_user.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("anon");
+        if !inbox_name_ok(user) {
+            return Err(format!(
+                "{INBOX_PREFIX_ENV}=user, but the NATS user name cannot be a subject token; set the prefix in full (_INBOX_<name>)"
+            ));
+        }
+        return Ok(Some(format!("{DEFAULT_INBOX_PREFIX}_{user}")));
+    }
+    match value.strip_prefix("_INBOX_") {
+        Some(name) if inbox_name_ok(name) => Ok(Some(value.to_string())),
+        _ => Err(format!(
+            "{INBOX_PREFIX_ENV} expects `user` or _INBOX_<name> (1 to 64 of A-Z a-z 0-9 _ -)"
+        )),
+    }
+}
+
+/// The prefix this process is configured to use, if any. A value that does
+/// not parse is reported once and ignored: replies keep arriving on `_INBOX`.
+fn configured_inbox_prefix() -> Option<String> {
+    #[cfg(test)]
+    if let Some(p) = TEST_INBOX_PREFIX.with(|c| c.borrow().clone()) {
+        return Some(p);
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let value = std::env::var(INBOX_PREFIX_ENV).ok();
+    let user = std::env::var("NATS_USER").ok();
+    match inbox_prefix_from(value.as_deref(), user.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("[nats] {e}; using {DEFAULT_INBOX_PREFIX}");
+            }
+            None
+        }
+    }
+}
+
+/// The prefix for the next inbox: the configured one, unless the broker
+/// refused it in this process.
+fn inbox_prefix_now() -> String {
+    match configured_inbox_prefix() {
+        Some(p) if INBOX_PREFIX_STATE.load(Ordering::Relaxed) != INBOX_PREFIX_REFUSED => p,
+        _ => DEFAULT_INBOX_PREFIX.to_string(),
+    }
+}
+
+/// With a configured prefix, ask the broker ONCE per process whether this
+/// identity may subscribe under it, before any request is sent on it.
+///
+/// A refused `SUB` is only reported by an async `-ERR`; the request that named
+/// the inbox as its reply subject is published regardless, and its answer goes
+/// where nobody listens. Finding out by sending a real request and retrying
+/// would send that request twice, and for an ask that is two answers composed.
+/// So: `SUB` a throwaway subject under the prefix, `PING`, and read to the
+/// `PONG`. Refused: say so once and use `_INBOX` for the rest of the process.
+/// No answer in two seconds: nothing is decided, and this request uses the
+/// configured prefix as asked.
+///
+/// Frames for other subscriptions that arrive during this one round trip are
+/// consumed and dropped, as the request paths themselves do.
+fn check_inbox_prefix(conn: &mut Conn, sid: u64) {
+    let Some(prefix) = configured_inbox_prefix() else { return };
+    if INBOX_PREFIX_STATE.load(Ordering::Relaxed) != INBOX_PREFIX_UNCHECKED {
+        return;
+    }
+    let probe = format!("{prefix}.check.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    if conn
+        .write_frames(format!("SUB {probe} {sid}\r\nUNSUB {sid}\r\nPING\r\n").as_bytes())
+        .is_err()
+    {
+        return;
+    }
+    let window = Duration::from_secs(2);
+    let prev = conn.read_timeout();
+    let _ = conn.set_read_timeout(Some(window));
+    let deadline = Instant::now() + window;
+    let mut refused = false;
+    let mut answered = false;
+    while Instant::now() < deadline {
+        match read_frame(&mut conn.reader) {
+            Ok(ReadOutcome::Frame(Frame::Pong)) => {
+                answered = true;
+                break;
+            }
+            Ok(ReadOutcome::Frame(Frame::Ping)) => {
+                let _ = conn.pong();
+            }
+            Ok(ReadOutcome::Frame(Frame::ServerErr(m))) => {
+                if is_permissions_error(&m)
+                    && subject_from_permissions_error(&m).as_deref() == Some(probe.as_str())
+                {
+                    refused = true; // the PONG still follows
+                } else {
+                    eprintln!("[nats] server error: {m}");
+                }
+            }
+            Ok(ReadOutcome::Frame(_)) => continue,
+            _ => break,
+        }
+    }
+    let _ = conn.set_read_timeout(prev);
+    if refused {
+        INBOX_PREFIX_STATE.store(INBOX_PREFIX_REFUSED, Ordering::Relaxed);
+        eprintln!(
+            "[nats] this identity may not subscribe under {prefix} ({INBOX_PREFIX_ENV}); replies use {DEFAULT_INBOX_PREFIX} for this process"
+        );
+    } else if answered {
+        INBOX_PREFIX_STATE.store(INBOX_PREFIX_ACCEPTED, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A configured prefix for the calling test thread only, so a test of the
+    /// prefix never changes what a test running beside it sends.
+    static TEST_INBOX_PREFIX: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn new_inbox_under(prefix: &str, tag: &str) -> String {
     use std::time::SystemTime;
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     format!(
-        "_INBOX.{}.{}.{}.{}",
+        "{}.{}.{}.{}.{}",
+        prefix,
         tag,
         std::process::id(),
         uuid::Uuid::new_v4().simple(),
@@ -2042,6 +2209,8 @@ impl ProbingPublisher {
                     .to_string(),
             ));
         }
+        check_inbox_prefix(&mut self.conn, self.next_sid);
+        self.next_sid += 1;
         let inbox = new_inbox("probe");
         let sid = self.next_sid.to_string();
         self.next_sid += 1;
@@ -2732,6 +2901,7 @@ impl SwarmTransport {
         request: &[u8],
         timeout: Duration,
     ) -> Result<Option<serde_json::Value>, NatsError> {
+        check_inbox_prefix(conn, self.alloc_sid());
         let sid = self.alloc_sid();
         let inbox = new_inbox("js");
 
@@ -4221,9 +4391,10 @@ impl SwarmTransport {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, NatsError> {
+        let mut conn = self.lock_conn()?;
+        check_inbox_prefix(&mut conn, self.alloc_sid());
         let inbox = new_inbox("req");
         let sid = self.alloc_sid();
-        let mut conn = self.lock_conn()?;
 
         // SUB inbox first so we don't race the reply; UNSUB <sid> 1 lets the
         // server clean up automatically after the first delivery.
@@ -4301,9 +4472,10 @@ impl SwarmTransport {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>, NatsError> {
+        let mut conn = self.lock_conn()?;
+        check_inbox_prefix(&mut conn, self.alloc_sid());
         let inbox = new_inbox("reqm");
         let sid = self.alloc_sid();
-        let mut conn = self.lock_conn()?;
 
         let mut frame = Vec::with_capacity(payload.len() + 128);
         let _ = write!(frame, "SUB {inbox} {sid}\r\n");
@@ -6260,6 +6432,160 @@ mod tests {
         let b = new_inbox("t");
         assert_ne!(a, b);
         assert!(a.starts_with("_INBOX.t."));
+    }
+
+    #[test]
+    fn inbox_prefix_is_off_unless_asked_for() {
+        assert_eq!(inbox_prefix_from(None, Some("serve")), Ok(None));
+        assert_eq!(inbox_prefix_from(Some(""), Some("serve")), Ok(None));
+        assert_eq!(inbox_prefix_from(Some("  "), None), Ok(None));
+    }
+
+    #[test]
+    fn inbox_prefix_from_the_user_or_as_written() {
+        assert_eq!(inbox_prefix_from(Some("user"), Some("serve")), Ok(Some("_INBOX_serve".to_string())));
+        assert_eq!(inbox_prefix_from(Some("user"), Some("mail-0xscada-qe")), Ok(Some("_INBOX_mail-0xscada-qe".to_string())));
+        assert_eq!(inbox_prefix_from(Some("user"), None), Ok(Some("_INBOX_anon".to_string())));
+        assert_eq!(inbox_prefix_from(Some("user"), Some("")), Ok(Some("_INBOX_anon".to_string())));
+        assert_eq!(inbox_prefix_from(Some("_INBOX_writer"), Some("serve")), Ok(Some("_INBOX_writer".to_string())));
+        // Every prefix this can produce is one a serving node will answer.
+        for p in ["_INBOX_serve", "_INBOX_anon", "_INBOX_mail-0xscada-qe"] {
+            let inbox = new_inbox_under(p, "req");
+            assert!(crate::serve_guard::is_valid_reply_inbox(&inbox), "{inbox}");
+        }
+    }
+
+    #[test]
+    fn an_inbox_prefix_that_could_reach_another_subject_is_refused() {
+        for bad in ["_INBOX", "_INBOX_", "_INBOX_a.b", "_INBOX_>", "_INBOX_*", "_INBOX_a b", "KANNAKA", "_INBOX.x", "INBOX_a"] {
+            assert!(inbox_prefix_from(Some(bad), Some("serve")).is_err(), "{bad:?}");
+        }
+        // A user name that is not one subject token cannot be derived from.
+        for user in ["a.b", "a b", "a>", "a*"] {
+            assert!(inbox_prefix_from(Some("user"), Some(user)).is_err(), "{user:?}");
+        }
+        let long = "a".repeat(65);
+        assert!(inbox_prefix_from(Some("user"), Some(&long)).is_err());
+    }
+
+    /// The two wire tests share the process-wide "what the broker said".
+    static INBOX_PREFIX_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A broker that answers every request with `ok` on its reply subject,
+    /// keeps (subject, reply subject) of each PUB, and, when `refuse` is set,
+    /// refuses any SUB whose subject starts with it.
+    fn replying_broker(refuse: Option<&'static str>) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let pubs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&pubs);
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let _ = sock.write_all(b"INFO {\"server_id\":\"fake\",\"proto\":1,\"max_payload\":1048576}\r\n");
+            let _ = sock.flush();
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut subs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                match parts.first().copied() {
+                    Some("SUB") if parts.len() >= 3 => {
+                        let subject = parts[1];
+                        if refuse.is_some_and(|r| subject.starts_with(r)) {
+                            let _ = sock.write_all(
+                                format!("-ERR 'Permissions Violation for Subscription to \"{subject}\"'\r\n").as_bytes(),
+                            );
+                        } else {
+                            subs.insert(subject.to_string(), parts[parts.len() - 1].to_string());
+                        }
+                    }
+                    Some("PUB") if parts.len() >= 4 => {
+                        let n: usize = parts[3].parse().unwrap_or(0);
+                        let mut payload = vec![0u8; n + 2];
+                        let _ = reader.read_exact(&mut payload);
+                        seen.lock().unwrap().push((parts[1].to_string(), parts[2].to_string()));
+                        if parts[1].starts_with("$JS.API.") {
+                            // No JetStream here; say so at once, as a scoped broker does.
+                            let _ = sock.write_all(
+                                format!("-ERR 'Permissions Violation for Publish to \"{}\"'\r\n", parts[1]).as_bytes(),
+                            );
+                        } else if let Some(sid) = subs.get(parts[2]) {
+                            let _ = sock.write_all(format!("MSG {} {} 2\r\nok\r\n", parts[2], sid).as_bytes());
+                        }
+                    }
+                    Some("PING") => {
+                        let _ = sock.write_all(b"PONG\r\n");
+                    }
+                    _ => {}
+                }
+                let _ = sock.flush();
+            }
+        });
+        (format!("nats://{addr}"), pubs)
+    }
+
+    fn asks_seen(pubs: &Arc<Mutex<Vec<(String, String)>>>) -> Vec<(String, String)> {
+        pubs.lock().unwrap().iter().filter(|(s, _)| s == "KANNAKA.ask.kannaka-prime").cloned().collect()
+    }
+
+    /// With a prefix configured and a broker that allows it, the request names
+    /// an inbox under that prefix and the reply arrives on it.
+    #[test]
+    fn a_configured_inbox_prefix_is_the_reply_subject_when_the_broker_allows_it() {
+        let _guard = INBOX_PREFIX_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        INBOX_PREFIX_STATE.store(INBOX_PREFIX_UNCHECKED, Ordering::Relaxed);
+        TEST_INBOX_PREFIX.with(|c| *c.borrow_mut() = Some("_INBOX_writer".to_string()));
+        let (url, pubs) = replying_broker(None);
+        let t = SwarmTransport::connect_with_creds(&url, Some(("writer".to_string(), "pw".to_string()))).expect("handshake");
+        let reply = t.request_one("KANNAKA.ask.kannaka-prime", b"{}", Duration::from_secs(3));
+        TEST_INBOX_PREFIX.with(|c| *c.borrow_mut() = None);
+        let state = INBOX_PREFIX_STATE.swap(INBOX_PREFIX_UNCHECKED, Ordering::Relaxed);
+
+        assert_eq!(reply.expect("the reply arrives"), b"ok");
+        assert_eq!(state, INBOX_PREFIX_ACCEPTED);
+        let asks = asks_seen(&pubs);
+        assert_eq!(asks.len(), 1);
+        assert!(asks[0].1.starts_with("_INBOX_writer.req."), "reply subject: {}", asks[0].1);
+    }
+
+    /// With a prefix configured and a broker that refuses it, each request is
+    /// sent ONCE, on `_INBOX`, and is answered: the refusal is found before
+    /// anything is asked, not by asking twice.
+    #[test]
+    fn a_refused_inbox_prefix_falls_back_to_the_default_and_asks_once() {
+        let _guard = INBOX_PREFIX_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        INBOX_PREFIX_STATE.store(INBOX_PREFIX_UNCHECKED, Ordering::Relaxed);
+        TEST_INBOX_PREFIX.with(|c| *c.borrow_mut() = Some("_INBOX_writer".to_string()));
+        let (url, pubs) = replying_broker(Some("_INBOX_"));
+        let t = SwarmTransport::connect_with_creds(&url, Some(("writer".to_string(), "pw".to_string()))).expect("handshake");
+        let first = t.request_one("KANNAKA.ask.kannaka-prime", b"{}", Duration::from_secs(3));
+        let second = t.request_one("KANNAKA.ask.kannaka-prime", b"{}", Duration::from_secs(3));
+        TEST_INBOX_PREFIX.with(|c| *c.borrow_mut() = None);
+        let state = INBOX_PREFIX_STATE.swap(INBOX_PREFIX_UNCHECKED, Ordering::Relaxed);
+
+        assert_eq!(first.expect("answered on the default inbox"), b"ok");
+        assert_eq!(second.expect("and again"), b"ok");
+        assert_eq!(state, INBOX_PREFIX_REFUSED);
+        let asks = asks_seen(&pubs);
+        assert_eq!(asks.len(), 2, "one PUB per request, never a second try: {asks:?}");
+        for (_, reply_to) in &asks {
+            assert!(reply_to.starts_with("_INBOX.req."), "reply subject: {reply_to}");
+        }
+    }
+
+    /// Nothing configured: the inbox is as it was.
+    #[test]
+    fn with_no_prefix_configured_the_inbox_is_the_default() {
+        let (url, pubs) = replying_broker(None);
+        let t = SwarmTransport::connect_with_creds(&url, Some(("writer".to_string(), "pw".to_string()))).expect("handshake");
+        assert_eq!(t.request_one("KANNAKA.ask.kannaka-prime", b"{}", Duration::from_secs(3)).expect("reply"), b"ok");
+        let asks = asks_seen(&pubs);
+        assert_eq!(asks.len(), 1);
+        assert!(asks[0].1.starts_with("_INBOX.req."), "{}", asks[0].1);
     }
 
     #[test]
