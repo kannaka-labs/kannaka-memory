@@ -252,10 +252,8 @@ fn cut(t: &str, from: usize, to: usize) -> String {
         || after.is_empty()
         || after.starts_with(['\n', '.', ',', ';', ':', '!', '?']);
     // A block that stood on a line of its own takes that line with it.
-    let after = match after.strip_prefix('
-') {
-        Some(rest) if before.is_empty() || before.ends_with('
-') => rest,
+    let after = match after.strip_prefix('\n') {
+        Some(rest) if before.is_empty() || before.ends_with('\n') => rest,
         _ => after,
     };
     format!("{before}{}{after}", if touching { "" } else { " " })
