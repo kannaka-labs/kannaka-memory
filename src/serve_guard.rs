@@ -280,10 +280,22 @@ pub fn requester_key(from: Option<&str>, reply_to: Option<&str>) -> String {
 /// This guard runs before every reply in the handler, including the two that
 /// predate this work (`bad json`, `empty text`), so it closes the primitive
 /// rather than only the refusal this change added.
+///
+/// The first token is `_INBOX`, or `_INBOX_<name>` with `<name>` 1 to 64 of
+/// `A-Z a-z 0-9 _ -`: a requester whose broker gives each user its own inbox
+/// prefix (`KANNAKA_NATS_INBOX_PREFIX`, see `nats::INBOX_PREFIX_ENV`) names
+/// such a subject. Nothing but a reply inbox starts with either.
 pub fn is_valid_reply_inbox(reply_to: &str) -> bool {
-    reply_to.starts_with("_INBOX.")
-        && reply_to.len() > "_INBOX.".len()
-        && !reply_to.contains(['*', '>', ' ', '\t', '\r', '\n'])
+    let Some((first, rest)) = reply_to.split_once('.') else {
+        return false;
+    };
+    let first_ok = first == "_INBOX"
+        || first.strip_prefix("_INBOX_").is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+    first_ok && !rest.is_empty() && !reply_to.contains(['*', '>', ' ', '\t', '\r', '\n'])
 }
 
 /// Is this declared id short enough to be worth answering at all?
@@ -902,6 +914,39 @@ mod tests {
             "_INBOX.a b",
             "_INBOX.a\r\nPUB evil 0",
             " _INBOX.a",
+        ] {
+            assert!(!is_valid_reply_inbox(bad), "should be refused: {bad:?}");
+        }
+    }
+
+    /// A requester on a broker with per-user inbox prefixes names
+    /// `_INBOX_<user>.<…>`. That is still only ever an inbox.
+    #[test]
+    fn a_per_user_inbox_is_an_inbox_and_nothing_else_is() {
+        for ok in [
+            "_INBOX_serve.req.1.2.3",
+            "_INBOX_anon.js.9.a.b",
+            "_INBOX_mail-0xscada-qe.reqm.9.a.b",
+            "_INBOX_pass_5741565842.x",
+        ] {
+            assert!(is_valid_reply_inbox(ok), "should be accepted: {ok}");
+            assert!(inbox_identity(ok).starts_with("_INBOX_"), "{ok}");
+        }
+        let too_long = format!("_INBOX_{}.x", "a".repeat(65));
+        for bad in [
+            "_INBOX_.x",
+            "_INBOX_serve",
+            "_INBOX_serve.",
+            "_INBOX_serve.>",
+            "_INBOX_*.x",
+            "_INBOX_a>b.x",
+            "_INBOX_a b.x",
+            "_INBOXserve.x",
+            "_INBOX-serve.x",
+            "X_INBOX_serve.x",
+            "KANNAKA._INBOX_serve.x",
+            "_INBOX_serve.a\r\nPUB evil 0",
+            too_long.as_str(),
         ] {
             assert!(!is_valid_reply_inbox(bad), "should be refused: {bad:?}");
         }
