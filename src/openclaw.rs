@@ -6762,8 +6762,8 @@ mod tests {
             assert_eq!(subject, "KANNAKA.events.memory.agent-under-test.remember");
             assert_eq!(p["memory_id"], id.to_string());
             assert_eq!(p["via"], re::VIA_API);
-            assert!(p.get("content").is_none(), "non-CLI default is ids: {p}");
-            assert_eq!(p["content_sha256"], re::content_sha256("the heron stands in the shallows"));
+            assert!(p.get("content").is_none(), "the default is ids: {p}");
+            assert!(p.get("content_sha256").is_none(), "no hash of the text at ids: {p}");
             // A later save with nothing new publishes nothing.
             sys.save().unwrap();
             assert_eq!(cap.lock().unwrap().len(), 1);
@@ -6818,7 +6818,7 @@ mod tests {
         /// explicit save. One event, with content (CLI default) and the stamped
         /// modality — the CLI no longer publishes its own copy.
         #[test]
-        fn cli_flow_publishes_once_with_content_and_stamped_modality() {
+        fn cli_flow_publishes_once_by_id_with_stamped_modality() {
             let (mut sys, dir, cap) = system("re_cli");
             sys.set_write_origin(re::VIA_CLI);
             sys.set_auto_save(false);
@@ -6837,7 +6837,10 @@ mod tests {
             let evs = events(&cap);
             assert_eq!(evs.len(), 1, "no double publish: {evs:?}");
             assert_eq!(evs[0]["via"], "cli");
-            assert_eq!(evs[0]["content"], "ship the release on friday");
+            assert!(evs[0].get("content").is_none(), "the CLI default is ids too: {}", evs[0]);
+            assert!(evs[0].get("content_sha256").is_none(), "{}", evs[0]);
+            assert!(!evs[0].to_string().contains("friday"), "{}", evs[0]);
+            assert_eq!(evs[0]["memory_id"], id.to_string());
             assert_eq!(evs[0]["modality"], "audio");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -6848,6 +6851,7 @@ mod tests {
             sys.set_remember_level(Some(RememberLevel::Content));
             sys.remember("with content").unwrap();
             assert_eq!(events(&cap)[0]["content"], "with content");
+            assert_eq!(events(&cap)[0]["content_sha256"], re::content_sha256("with content"));
 
             sys.set_remember_level(Some(RememberLevel::Off));
             sys.set_write_origin(re::VIA_CLI);

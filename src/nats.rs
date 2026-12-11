@@ -2216,16 +2216,16 @@ pub enum EventPayload<'a> {
     /// Subject: `KANNAKA.events.memory.<agent_id>.remember`
     ///
     /// #1057: published from the shared write path for every persisted new
-    /// memory, not only `kannaka remember`. `content` is `None` at the `ids`
-    /// level (the default for every origin except the explicit CLI): the key
-    /// is then omitted from the payload, and `content_sha256` still lets a
-    /// reader match the event to text it already holds. `via` names the
+    /// memory, not only `kannaka remember`. `content` and `content_sha256`
+    /// are `None` at the `ids` level (the default for every origin): both
+    /// keys are then omitted from the payload, because a hash of the text
+    /// lets a reader confirm a guess at it. `via` names the
     /// write origin (`cli`, `agent`, `dream`, `absorb`, `sync`, `import`, …).
     MemoryRemember {
         agent_id: &'a str,
         memory_id: &'a uuid::Uuid,
         content: Option<&'a str>,
-        content_sha256: &'a str,
+        content_sha256: Option<&'a str>,
         importance: f32,
         modality: &'a str,
         via: &'a str,
@@ -2334,7 +2334,10 @@ impl<'a> EventPayload<'a> {
                 if let Some(content) = content {
                     obj.insert("content".into(), serde_json::json!(content));
                 }
-                obj.insert("content_sha256".into(), serde_json::json!(content_sha256));
+                // Only beside the text: a hash alone confirms a guess at it.
+                if let Some(sha) = content_sha256 {
+                    obj.insert("content_sha256".into(), serde_json::json!(sha));
+                }
                 obj.insert("importance".into(), serde_json::json!(importance));
                 obj.insert("modality".into(), serde_json::json!(modality));
                 obj.insert("via".into(), serde_json::json!(via));
