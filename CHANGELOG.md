@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.17.16] — 2026-12-10
+
+Six changes about what a memory's text may do on the bus. Three of them are breaking for anyone who shared memory text between nodes: the text now stays on the node unless a setting says otherwise.
+
+### BREAKING: a new memory is announced to the swarm by id only (#1229)
+
+`kannaka remember` used to put the whole memory on `KANNAKA.memory.new`: text, vector, every field, and a signature over the text. It now sends `agent_id`, `memory_id` and the two counts.
+
+**This stops `swarm join/listen --auto-sync` from copying memories between nodes.** To keep copying, set the level on the node that writes: `kannaka config set events.memory_new content`, or `[events] memory_new = "content"`, or env `KANNAKA_EVENTS_MEMORY_NEW=content`. `off` publishes nothing. The line `remember` prints on stderr names the command. A receiving node logs `announced memory <id> by id only; nothing to import`.
+
+### BREAKING: the remember event is `ids` for every origin, with no hash of the text (#1233)
+
+`KANNAKA.events.memory.<agent>.remember` used to carry the whole text for an explicit `kannaka remember` when no level was set. The default is now `ids` for every origin: `memory_id`, `agent_id`, `importance`, `modality`, `via`.
+
+**`content_sha256` is no longer on an `ids` event.** A hash of the text lets anyone holding a guess at the text confirm it, so it travels only with the text. To publish text and hash again: `kannaka config set events.remember content`, or `[events] remember = "content"`, or env `KANNAKA_EVENTS_REMEMBER=content`. A consumer that matched `ids` events to text by hash can no longer do so.
+
+### BREAKING: exemplars go out by id only (#1231)
+
+`kannaka swarm exemplars publish` used to send the exemplar memory's full text, a summary made of snippets of five members, a theme (the first five words of one member) and a signature over the text. It now sends the agent id, cluster id, exemplar memory id, size and the cluster's numbers.
+
+**`swarm absorb` and `swarm autoabsorb` have nothing to absorb from a node on this version**, because absorbing means re-encoding the text. Both count such an exemplar under its own line (`carried no text`). `swarm exemplars list` shows the memory id and `no text published`. Exemplars with text from an older node are read as before. There is no setting that turns the text back on.
+
+### A private message leaves in a recall or neighbours reply as id and strength only (#1232)
+
+`KANNAKA.recall.<agent>` and `KANNAKA.neighbors.<agent>` answered with the full text of every row. A row that starts with the private-message provenance label now goes out as `id`, `strength` and `"content_withheld": "private"`. This holds for every requester, because a request on the bus does not prove who sent it; a service on the same host that needs the text reads the store. A private message is also refused as the `id` anchor of a neighbours request, with the answer a missing id gets. Every other row is unchanged.
+
+### An ask hands on only the words meant for the asker (#1228)
+
+Answers on `KANNAKA.ask.<agent>` could open with the recall written out as text (memory ids, strengths, quoted memories). New `src/her_words.rs` is the one door every ask returns through. It removes recall blocks, the line that announces a tool, and everything before the last line marked `ALOUD:`. The ask log keeps the answer as it came beside the one that was sent (`raw_answer`).
+
+### A per-user reply-inbox prefix, off unless asked for (#1230)
+
+A serving node now also answers a reply subject of the form `_INBOX_<name>.<…>`. A requester uses such a prefix only when `KANNAKA_NATS_INBOX_PREFIX` is set (`user`, or `_INBOX_<name>` in full). It asks the broker once whether it may subscribe there and falls back to `_INBOX` for the process if refused. With the variable unset no byte on the wire changes.
+
+### A socket-timeout test no longer fails on kernels with 4 ms ticks (#1234)
+
+`nats::tests::set_timeout_clamps_none_and_large_to_poll_max` required a 250 ms timeout to read back as exactly 250 ms; such a kernel returns 252 ms. Test only.
+
+### Known, not changed in this release
+
+- `kannaka substrate run` answers `KANNAKA.substrate.recall` with the full text of whatever store it opened. Run it only on a synthetic store.
+- With `FLUX_URL` set, every new memory sends its first 120 characters to Flux, whatever the levels above say.
+- The ACP agent can post a list of recalled memory texts to a Buzz channel when no model answer is available.
+
 ## [0.17.15] — 2026-12-06
 
 ### `kannaka identity` signs in at spacechild.love directly (#1224)
