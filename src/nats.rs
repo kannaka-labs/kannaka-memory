@@ -5047,15 +5047,18 @@ mod tests {
     /// into its own wave space — a foreign centroid was never usable.
     #[test]
     fn exemplar_payload_meets_the_amended_contract() {
-        // Mirror the swarm exemplar builder's shape (handlers/swarm.rs).
-        let mut payload = serde_json::json!({
-            "agent_id": "test-agent",
-            "cluster_id": 7,
-            "size": 3,
-            "content": "distilled cluster exemplar",
-            "amplitude": 0.42,
-            "created_at": chrono::Utc::now().to_rfc3339(),
-        });
+        // The real builder (handlers/swarm.rs publishes exactly this).
+        let cluster: crate::observe::ClusterInfo = serde_json::from_value(serde_json::json!({
+            "size": 3, "order_parameter": 0.9, "theme": "five words of a memory",
+            "mean_amplitude": 0.42, "cluster_id": 7,
+            "exemplar_content": "distilled cluster exemplar",
+        }))
+        .expect("cluster");
+        let mut payload = crate::exemplar_wire::exemplar_payload(
+            "test-agent",
+            &cluster,
+            &chrono::Utc::now().to_rfc3339(),
+        );
         add_envelope(&mut payload);
 
         // The contract's four required keys, value AND type.
