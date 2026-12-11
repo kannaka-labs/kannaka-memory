@@ -208,11 +208,13 @@ mod tests {
         let right = sys.remember(RIGHT).unwrap();
         sys.save().unwrap();
         let sidecar = sidecar_path(&dir.join("kannaka.hrm"));
-        let row_before = sys.engine.store.get(&wrong).unwrap().unwrap().clone();
 
         // Before: an ordinary row, text and all.
         let before = sent(&mut sys, WRONG);
         assert_eq!(find(&before, &wrong)["content"], WRONG);
+        // The row as it stands when the retraction is written (an ordinary
+        // recall, like the one above, may raise an unretracted memory).
+        let row_before = sys.engine.store.get(&wrong).unwrap().unwrap().clone();
 
         // Retracted: the id and strength go out, the words do not. The
         // memory that corrects it travels with its own text.
