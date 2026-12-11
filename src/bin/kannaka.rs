@@ -3021,7 +3021,7 @@ fn main() {
     // ADR-0059 §1: a node that has not joined the swarm does not publish.
     // Without this a fresh install's `kannaka remember` dialled the built-in
     // public broker and sent the memory's text (the remember event at its
-    // CLI default `content`, and `KANNAKA.memory.new`). Open when
+    // then CLI default `content`, and `KANNAKA.memory.new`). Open when
     // `swarm.enabled`, when swarm credentials are present, or when this
     // invocation names a bus (`--nats-url` / `KANNAKA_NATS_URL`). Read here,
     // before the dream command seeds KANNAKA_NATS_URL from config (#87).

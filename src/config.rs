@@ -58,10 +58,10 @@ pub struct KannakaConfig {
 ///
 /// `remember = "off" | "ids" | "content"` sets the payload of
 /// `KANNAKA.events.memory.<agent>.remember`, which every write path publishes
-/// after a successful save. Empty (the default) means the per-origin default:
-/// `content` for an explicit `kannaka remember`, `ids` (id, agent, importance,
-/// modality, via, content_sha256 — no text) for every other origin. A set value
-/// applies to every origin. Env override: `KANNAKA_EVENTS_REMEMBER`.
+/// after a successful save. Empty (the default) means `ids` for every origin,
+/// an explicit `kannaka remember` included: id, agent, importance, modality,
+/// via; no text and no hash of it. `content` adds the text and its sha256. A
+/// set value applies to every origin. Env override: `KANNAKA_EVENTS_REMEMBER`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventsConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]

@@ -72,8 +72,8 @@ Flags:
 Side effects: publishes `KANNAKA.memory.new` + `KANNAKA.events.memory.<agent>.remember`
 (durable JetStream event for replay). Since #1057 every write path (agent loop, dreams,
 absorb, sync, import, …) publishes the remember event too, tagged `via`. Payload level:
-`[events] remember = off|ids|content` (env `KANNAKA_EVENTS_REMEMBER`). Unset: the CLI
-sends `content`, and every other origin sends `ids` (no text, plus `content_sha256`).
+`[events] remember = off|ids|content` (env `KANNAKA_EVENTS_REMEMBER`). Unset: every
+origin, the CLI included, sends `ids` (no text and no hash of it). `content` adds the text.
 
 ### recall — resonance query
 
