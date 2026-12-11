@@ -824,9 +824,9 @@ pub(crate) fn sha256_hex(text: &str) -> String {
 
 /// The rows of one `KANNAKA.recall.<agent_id>` reply.
 ///
-/// Full text for a memory that is not private. A private message goes out as
-/// its id and strength only, whoever asks: a request does not prove who sent
-/// it (see `kannaka_memory::bus_rows`).
+/// Full text for an ordinary memory. A private message or a retracted
+/// memory goes out as its id and strength only, whoever asks: a request does
+/// not prove who sent it (see `kannaka_memory::bus_rows`).
 #[cfg(feature = "nats")]
 fn _recall_rows(
     sys: &mut kannaka_memory::openclaw::KannakaMemorySystem,
@@ -862,6 +862,7 @@ fn _recall_rows(
                         &r.id.to_string(),
                         &r.content,
                         r.strength,
+                        r.retracted.is_some(),
                         serde_json::json!({
                             "similarity": r.similarity,
                             "age_hours": r.age_hours,
@@ -900,15 +901,13 @@ fn _neighbors_reply(
     // else falls back to `query`. Mirrors the CLI's precedence.
     let id_str = req.get("id").and_then(|v| v.as_str());
     let (query, anchor) = match id_str.and_then(|s| s.parse::<uuid::Uuid>().ok()) {
-        Some(uuid) => match sys.engine.store.get(&uuid) {
-            // What sits next to a private message says something about its
-            // words, so a private message is not an anchor on the bus. It
-            // falls through to the answer a missing id gets, word for word,
-            // so the refusal does not confirm that the id exists.
-            Ok(Some(m)) if !kannaka_memory::bus_rows::is_private(&m.content) => {
-                (m.content.clone(), serde_json::json!({ "id": uuid.to_string() }))
-            }
-            _ => {
+        // What sits next to a private message or a retracted memory says
+        // something about its words, so neither is an anchor on the bus.
+        // Both get the answer a missing id gets, word for word, so the
+        // refusal does not confirm that the id exists.
+        Some(uuid) => match kannaka_memory::bus_rows::anchor_text(&mut *sys.engine.store, &uuid) {
+            Some(text) => (text, serde_json::json!({ "id": uuid.to_string() })),
+            None => {
                 return serde_json::json!({
                     "from": agent_id,
                     "error": format!("memory {uuid} not found"),
@@ -937,11 +936,13 @@ fn _neighbors_reply(
             let neighbors: Vec<serde_json::Value> = results
                 .iter()
                 .map(|m| {
-                    // A private message goes out as id and strength only.
+                    // A private message or a retracted memory goes out as
+                    // id and strength only.
                     kannaka_memory::bus_rows::row(
                         &m.id.to_string(),
                         &m.content,
                         m.strength,
+                        m.retracted.is_some(),
                         serde_json::json!({
                             "similarity": m.similarity,
                             "age_hours": m.age_hours,
