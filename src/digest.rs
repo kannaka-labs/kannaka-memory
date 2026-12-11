@@ -466,10 +466,21 @@ mod tests {
     fn leaf_rebuilds_from_a_remember_event() {
         use crate::remember_events::{build_remember_event, RememberLevel, VIA_DREAM};
         let (mid, text) = three()[1];
-        let (_, payload) =
+        // The hash travels only with the text (`content` level, 0.17.16).
+        let (_, ids) =
             build_remember_event(RememberLevel::Ids, "kannaka", &mid, text, 0.5, "text", VIA_DREAM)
                 .unwrap();
-        assert!(payload.get("content").is_none());
+        assert!(ids.get("content").is_none() && ids.get("content_sha256").is_none());
+        let (_, payload) = build_remember_event(
+            RememberLevel::Content,
+            "kannaka",
+            &mid,
+            text,
+            0.5,
+            "text",
+            VIA_DREAM,
+        )
+        .unwrap();
         let ev_id = id(payload["memory_id"].as_str().unwrap());
         let ev_sha_hex = payload["content_sha256"].as_str().unwrap();
         let mut ev_sha = [0u8; 32];
