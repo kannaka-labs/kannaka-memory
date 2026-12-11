@@ -97,6 +97,8 @@ pub mod hive_bridge;
 pub mod swarm_loop;
 pub mod paradox;
 pub mod queen;
+/// Memory rows as they leave on the bus: a private message is id and strength only.
+pub mod bus_rows;
 pub mod invariant;
 pub mod cmf;
 pub mod consciousness;
