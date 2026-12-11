@@ -93,6 +93,12 @@ kannaka swarm sync
 kannaka swarm listen --auto-sync
 ```
 
+By default a node announces a new memory to the swarm by id only: its text stays on the node, and a peer's `--auto-sync` has nothing to import. To copy memories between your own nodes over the bus, set this on the node that writes them:
+
+```bash
+kannaka config set events.memory_new content   # off | ids | content
+```
+
 ## Optional: Kannaktopus
 
 Add multi-agent orchestration to your hive:
