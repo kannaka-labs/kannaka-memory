@@ -902,16 +902,12 @@ fn _neighbors_reply(
     let (query, anchor) = match id_str.and_then(|s| s.parse::<uuid::Uuid>().ok()) {
         Some(uuid) => match sys.engine.store.get(&uuid) {
             // What sits next to a private message says something about its
-            // words, so a private message is not an anchor on the bus.
-            Ok(Some(m)) if kannaka_memory::bus_rows::is_private(&m.content) => {
-                return serde_json::json!({
-                    "from": agent_id,
-                    "error": format!(
-                        "memory {uuid} is private; its neighbours are not served over the bus"
-                    ),
-                })
+            // words, so a private message is not an anchor on the bus. It
+            // falls through to the answer a missing id gets, word for word,
+            // so the refusal does not confirm that the id exists.
+            Ok(Some(m)) if !kannaka_memory::bus_rows::is_private(&m.content) => {
+                (m.content.clone(), serde_json::json!({ "id": uuid.to_string() }))
             }
-            Ok(Some(m)) => (m.content.clone(), serde_json::json!({ "id": uuid.to_string() })),
             _ => {
                 return serde_json::json!({
                     "from": agent_id,
@@ -3721,8 +3717,18 @@ mod private_rows_on_the_bus_tests {
         let req = serde_json::json!({ "id": private.to_string() });
         let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
         assert!(reply.get("neighbors").is_none(), "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains("is private"), "{reply}");
         assert_no_private_words(&reply.to_string());
+
+        // The refusal is the answer a missing id gets, with only the id
+        // differing: nothing in it says the memory exists.
+        let missing = uuid::Uuid::new_v4();
+        let req = serde_json::json!({ "id": missing.to_string() });
+        let absent = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        assert_eq!(
+            reply.to_string().replace(&private.to_string(), "ID"),
+            absent.to_string().replace(&missing.to_string(), "ID"),
+        );
+        assert!(absent["error"].as_str().unwrap().contains("not found"), "{absent}");
 
         let req = serde_json::json!({ "id": open.to_string() });
         let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
