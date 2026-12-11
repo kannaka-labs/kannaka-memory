@@ -11,6 +11,8 @@ pub(crate) mod fs_util;
 pub use fs_util::write_encoder_stamp;
 pub mod bridge;
 pub mod observe;
+/// What an exemplar says on the bus: ids and numbers, never memory text.
+pub mod exemplar_wire;
 pub mod openclaw;
 /// #1057: `MemoryRemember` from the shared write path — levels, origins, sink.
 pub mod remember_events;
