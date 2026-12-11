@@ -858,11 +858,8 @@ fn _recall_rows(
                         .flatten()
                         .map(|m| m.phase)
                         .unwrap_or(0.0);
-                    kannaka_memory::bus_rows::row(
-                        &r.id.to_string(),
-                        &r.content,
-                        r.strength,
-                        r.retracted.is_some(),
+                    kannaka_memory::bus_rows::result_row(
+                        r,
                         serde_json::json!({
                             "similarity": r.similarity,
                             "age_hours": r.age_hours,
@@ -938,11 +935,8 @@ fn _neighbors_reply(
                 .map(|m| {
                     // A private message or a retracted memory goes out as
                     // id and strength only.
-                    kannaka_memory::bus_rows::row(
-                        &m.id.to_string(),
-                        &m.content,
-                        m.strength,
-                        m.retracted.is_some(),
+                    kannaka_memory::bus_rows::result_row(
+                        m,
                         serde_json::json!({
                             "similarity": m.similarity,
                             "age_hours": m.age_hours,

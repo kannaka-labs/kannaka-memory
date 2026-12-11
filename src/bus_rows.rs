@@ -94,6 +94,12 @@ pub fn row(
     serde_json::Value::Object(out)
 }
 
+/// One recall result as a row of a bus reply. Reads the retraction mark off
+/// the result itself, so a responder cannot forget to pass it.
+pub fn result_row(r: &crate::openclaw::RecallResult, extra: serde_json::Value) -> serde_json::Value {
+    row(&r.id.to_string(), &r.content, r.strength, r.retracted.is_some(), extra)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +191,7 @@ mod tests {
         sys.recall(q, 5)
             .unwrap()
             .iter()
-            .map(|r| row(&r.id.to_string(), &r.content, r.strength, r.retracted.is_some(), extra()))
+            .map(|r| result_row(r, extra()))
             .collect()
     }
 
@@ -248,6 +254,23 @@ mod tests {
         let after = sent(&mut sys, WRONG);
         assert_eq!(find(&after, &wrong)["content"], WRONG);
         assert!(find(&after, &wrong).get(WITHHELD_KEY).is_none());
+        assert_eq!(anchor_text(&mut *sys.engine.store, &wrong).as_deref(), Some(WRONG));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No recall between the record and the request: the anchor check reads
+    /// the retractions itself.
+    #[test]
+    fn a_retraction_written_a_moment_ago_already_stops_the_anchor() {
+        use crate::retraction::{sidecar_path, test_write, Kind};
+        let (mut sys, dir) = temp_sys("anchor_fresh");
+        let wrong = sys.remember(WRONG).unwrap();
+        sys.save().unwrap();
+        let sidecar = sidecar_path(&dir.join("kannaka.hrm"));
+        assert_eq!(anchor_text(&mut *sys.engine.store, &wrong).as_deref(), Some(WRONG));
+        test_write(&sidecar, Kind::Retract, wrong, WRONG, None);
+        assert_eq!(anchor_text(&mut *sys.engine.store, &wrong), None);
+        test_write(&sidecar, Kind::Withdraw, wrong, WRONG, None);
         assert_eq!(anchor_text(&mut *sys.engine.store, &wrong).as_deref(), Some(WRONG));
         let _ = std::fs::remove_dir_all(&dir);
     }
