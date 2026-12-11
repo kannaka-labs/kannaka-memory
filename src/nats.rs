@@ -7393,12 +7393,17 @@ mod tests {
         assert_eq!(sub.reader.get_ref().read_timeout().unwrap(), Some(SUB_POLL_MAX));
         sub.set_timeout(Some(Duration::from_secs(3600))).unwrap();
         assert_eq!(sub.reader.get_ref().read_timeout().unwrap(), Some(SUB_POLL_MAX));
-        // A value below the cap is preserved.
+        // A value below the cap is preserved. The kernel stores a socket
+        // timeout in clock ticks and reads it back rounded up to one (4 ms at
+        // HZ=250, so 250 ms comes back as 252 ms), so allow up to 10 ms over,
+        // never under, and well below the cap.
         sub.set_timeout(Some(Duration::from_millis(250))).unwrap();
-        assert_eq!(
-            sub.reader.get_ref().read_timeout().unwrap(),
-            Some(Duration::from_millis(250))
+        let got = sub.reader.get_ref().read_timeout().unwrap().expect("a timeout is set");
+        assert!(
+            got >= Duration::from_millis(250) && got <= Duration::from_millis(260),
+            "250 ms came back as {got:?}"
         );
+        assert!(got < SUB_POLL_MAX, "the test value must sit below the cap");
     }
 
     // -----------------------------------------------------------------------
