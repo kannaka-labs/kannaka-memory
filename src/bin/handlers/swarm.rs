@@ -1459,56 +1459,16 @@ pub(crate) fn handle_swarm_exemplars(
                     .partial_cmp(&a.mean_amplitude)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            // inc-1b: ALWAYS sign exemplar emits with the node key so peers running
-            // the corroboration gate can verify + accrue. Best-effort load.
-            let node_seed = kannaka_memory::provenance::node_signing_key(&data_dir()).ok();
             let mut published = 0;
             for c in clusters.iter().take(top_k) {
-                let mut payload = serde_json::json!({
-                    "agent_id": agent_id,
-                    "cluster_id": c.cluster_id,
-                    "size": c.size,
-                    "content": c.exemplar_content,
-                    "exemplar_id": c.exemplar_id,
-                    "amplitude": c.mean_amplitude,
-                    "frequency": c.mean_frequency,
-                    "phase": c.mean_phase,
-                    "modality": c.dominant_modality,
-                    "theme": c.theme,
-                    "semantic_summary": c.semantic_summary,
-                    "coherence": c.coherence,
-                    "xi_diversity": c.xi_diversity,
-                    "created_at": chrono::Utc::now().to_rfc3339(),
-                });
-                // Sign over (exemplar_id, content, amplitude) — the fields the
-                // absorbing node's admit() reconstructs. Only when both id+content
-                // are present and parseable.
-                if let (Some(seed), Some(content), Some(eid)) = (
-                    &node_seed,
-                    c.exemplar_content.as_deref(),
-                    c.exemplar_id.as_deref(),
-                ) {
-                    if let Ok(mem_id) = uuid::Uuid::parse_str(eid) {
-                        let nonce = *uuid::Uuid::new_v4().as_bytes();
-                        let ts = kannaka_memory::provenance::now_ms();
-                        let sig = kannaka_memory::sign_mem(
-                            seed,
-                            kannaka_memory::SIGN_AGENT_ID,
-                            mem_id,
-                            &nonce,
-                            ts,
-                            content,
-                            kannaka_memory::SUBJECT_EXEMPLAR,
-                            kannaka_memory::provenance::amp_to_q16(c.mean_amplitude),
-                            kannaka_memory::PROV_TIER,
-                        );
-                        if let (Some(obj), Ok(v)) =
-                            (payload.as_object_mut(), serde_json::to_value(&sig))
-                        {
-                            obj.insert("provenance_sig".to_string(), v);
-                        }
-                    }
-                }
+                // Ids and numbers only: no memory text, no summary, no theme
+                // (the theme is a memory's first five words), and so no
+                // signature over the text either. See `exemplar_wire`.
+                let payload = kannaka_memory::exemplar_wire::exemplar_payload(
+                    &agent_id,
+                    c,
+                    &chrono::Utc::now().to_rfc3339(),
+                );
                 match transport.publish_exemplar(&agent_id, c.cluster_id, &payload) {
                     Ok(()) => {
                         published += 1;
@@ -1527,7 +1487,7 @@ pub(crate) fn handle_swarm_exemplars(
             // durable — live subscribers may have seen the PUBs, but list/
             // absorb/autoabsorb read only the JetStream history.
             println!(
-                "Published {} exemplars from {} (top-{} by amplitude){}",
+                "Published {} exemplars from {} by id only, no memory text (top-{} by amplitude){}",
                 published,
                 agent_id,
                 top_k,
@@ -1552,10 +1512,10 @@ pub(crate) fn handle_swarm_exemplars(
                 let agent = e.get("agent_id").and_then(|v| v.as_str()).unwrap_or("?");
                 let cid = e.get("cluster_id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let amp = e.get("amplitude").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let content = e
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(no content)");
+                // An exemplar sent by id only has no text to preview.
+                let no_text = kannaka_memory::exemplar_wire::no_text_note(e);
+                let content = kannaka_memory::exemplar_wire::exemplar_text(e)
+                    .unwrap_or(no_text.as_str());
                 // SECURITY (increment-0): agent_id + content are attacker-
                 // controllable wire strings — sanitize before printing (strip
                 // ANSI/control bytes) and flag sources not on the trusted
@@ -1857,6 +1817,7 @@ pub(crate) fn handle_swarm_absorb(
     let mut reinforced = 0usize;
     let mut skipped_threshold = 0usize;
     let mut skipped_self = 0usize;
+    let mut skipped_no_text = 0usize;
     // #890: self-origin is every identity this node may have published
     // under, not just the configured one. See `self_identities`.
     let my_ids = self_identities(cfg);
@@ -1881,10 +1842,12 @@ pub(crate) fn handle_swarm_absorb(
             skipped_self += 1;
             continue;
         }
-        let content = e.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if content.is_empty() {
+        // Absorbing means re-encoding the text here; an exemplar sent by id
+        // only has none, so there is nothing to absorb. Counted, not silent.
+        let Some(content) = kannaka_memory::exemplar_wire::exemplar_text(e) else {
+            skipped_no_text += 1;
             continue;
-        }
+        };
 
         // Resonance against the local medium — compute by recall-and-check
         // the top result's strength.
@@ -2015,6 +1978,9 @@ pub(crate) fn handle_swarm_absorb(
     }
     println!("  skipped (threshold/length): {skipped_threshold}");
     println!("  skipped (self-origin):      {skipped_self}");
+    if skipped_no_text > 0 {
+        println!("  carried no text (id only):  {skipped_no_text}  (nothing to absorb)");
+    }
 }
 
 #[cfg(not(feature = "nats"))]
@@ -2377,6 +2343,7 @@ pub(crate) fn handle_swarm_autoabsorb(
     let mut skipped_capped = 0usize;
     let mut skipped_resonant = 0usize;
     let mut skipped_low = 0usize;
+    let mut skipped_no_text = 0usize;
 
     // inc-1b corroboration admit() chokepoint state. DORMANT unless the gate is
     // enabled AND seeds are pinned (then it governs each absorb below).
@@ -2402,8 +2369,13 @@ pub(crate) fn handle_swarm_autoabsorb(
             continue;
         }
 
-        let content = e.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if content.is_empty() || content.len() < 30 {
+        // An exemplar sent by id only has no text to re-encode: nothing to
+        // absorb. Counted on its own line, not folded into "low".
+        let Some(content) = kannaka_memory::exemplar_wire::exemplar_text(e) else {
+            skipped_no_text += 1;
+            continue;
+        };
+        if content.len() < 30 {
             skipped_low += 1;
             continue;
         }
@@ -2531,13 +2503,14 @@ pub(crate) fn handle_swarm_autoabsorb(
     }
 
     eprintln!(
-        "[autoabsorb] sweep complete{}: +{} absorbed (self={} capped={} resonant={} low={})",
+        "[autoabsorb] sweep complete{}: +{} absorbed (self={} capped={} resonant={} low={} no_text={})",
         if dry_run { " (DRY RUN)" } else { "" },
         absorbed,
         skipped_self,
         skipped_capped,
         skipped_resonant,
-        skipped_low
+        skipped_low,
+        skipped_no_text
     );
 }
 
