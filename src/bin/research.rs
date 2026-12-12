@@ -3495,10 +3495,11 @@ fn run_experiment_l5_session(params: &Params) {
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(2.0);
-    // DREAM_GRAVITY=0.35 confirmed optimal (Jul 31 2026 notes): the pre-dream phase
-    // topology gets weighted 0.35× toward the attractor's phase-neighbors, reinforcing
-    // B_primed vs B_naive transfer distinction. DREAM_GRAVITY env var still overrides.
-    l5_params.dream_gravity = 0.35;
+    // DREAM_GRAVITY was 0.35 (Jul 31 2026), optimal for the over-aggressive stage_prune
+    // that existed before commit 87882d1 (Dec 3 2026). With correct one-step-per-memory
+    // pruning the gravity distorts the phase topology and hurts transfer/xi. Now 0.0.
+    // DREAM_GRAVITY env var still overrides.
+    l5_params.dream_gravity = 0.0;
     let params = &l5_params;
 
     // Build Corpus A (hardness=2, bimodal frequency assignment)
