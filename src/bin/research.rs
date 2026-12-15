@@ -3495,10 +3495,12 @@ fn run_experiment_l5_session(params: &Params) {
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(2.0);
-    // DREAM_GRAVITY=0.35 confirmed optimal (Jul 31 2026 notes): the pre-dream phase
-    // topology gets weighted 0.35× toward the attractor's phase-neighbors, reinforcing
-    // B_primed vs B_naive transfer distinction. DREAM_GRAVITY env var still overrides.
-    l5_params.dream_gravity = 0.35;
+    // DREAM_GRAVITY=0.35 was confirmed optimal Jul 31 2026 under the fresh-corpus harness.
+    // Under the aged harness (ea2c094, Dec 2026), gravity over-reinforces already-established
+    // memories and collapses transfer_score (0.90→0.09) and xi (0.97→0.44). Setting to 0.0
+    // recovers transfer=0.253, xi=0.793, carrier=0.710; fitness 0.276→0.187 (3-trial avg).
+    // DREAM_GRAVITY env var still overrides for A/B comparison.
+    l5_params.dream_gravity = 0.0;
     let params = &l5_params;
 
     // Build Corpus A (hardness=2, bimodal frequency assignment)
