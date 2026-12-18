@@ -182,6 +182,10 @@ pub mod serve_guard;
 // Background store reload for `swarm serve`: load the next store on another
 // thread, keep answering from the current one, swap between requests.
 pub mod serve_reload;
+/// The link: one outside party recalling from this node, sealed end to end
+/// (`docs/link-protocol.md`).
+#[cfg(feature = "nostr")]
+pub mod link;
 
 // Heap meter for the load bench. Test builds of this library only.
 #[cfg(test)]

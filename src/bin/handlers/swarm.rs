@@ -450,6 +450,37 @@ pub(crate) fn handle_swarm_serve(
         ),
     }
 
+    // The link (`kannaka link new`, docs/link-protocol.md): recall for the one
+    // outside service that holds this node's link code. Served only when the
+    // owner has made a secret; requests and replies are sealed with it, so the
+    // other seats on the bus, which can read this subject and the reply inbox,
+    // learn nothing of the question or the memories. Own connection, like the
+    // two responders above.
+    #[cfg(feature = "nostr")]
+    let link_keys = crate::handlers_link::load_secret()
+        .filter(|_| kannaka_memory::link::valid_agent_id(&agent_id))
+        .map(|s| kannaka_memory::link::Keys::derive(&s));
+    #[cfg(feature = "nostr")]
+    let link_transport = link_keys
+        .as_ref()
+        .and_then(|_| kannaka_memory::nats::SwarmTransport::connect(&nats_url).ok());
+    #[cfg(feature = "nostr")]
+    let mut link_sub = link_transport.as_ref().and_then(|t| {
+        t.subscribe_with_queue(&kannaka_memory::link::subject(&agent_id), Some(&serve_group)).ok()
+    });
+    #[cfg(feature = "nostr")]
+    let mut link_seen = kannaka_memory::link::Seen::default();
+    #[cfg(feature = "nostr")]
+    if link_keys.is_some() {
+        match link_sub.as_mut() {
+            Some(s) => {
+                let _ = s.set_timeout(Some(Duration::from_millis(250)));
+                eprintln!("[swarm serve] serving the link on {}", kannaka_memory::link::subject(&agent_id));
+            }
+            None => eprintln!("[swarm serve] WARN: this node has a link but its responder is unavailable (connection or subscribe failed)"),
+        }
+    }
+
     // ADR-0036 Phase 1: this daemon is read-only and never saves the .hrm, but
     // it serves the bulk of recall traffic — so its reactivation bumps must be
     // flushed to the sidecar (sidecar-only write, safe under readonly) or the
@@ -810,6 +841,64 @@ pub(crate) fn handle_swarm_serve(
         }
         if neighbors_closed {
             neighbors_sub = None;
+        }
+        // The link. A request that does not open with this node's secret, is
+        // stale or is a repeat gets no reply at all: silence tells a stranger
+        // nothing, and there is nothing to amplify.
+        #[cfg(feature = "nostr")]
+        {
+            let mut link_closed = false;
+            if let (Some(lsub), Some(keys), Some(lt)) = (link_sub.as_mut(), link_keys.as_ref(), link_transport.as_ref()) {
+                match lsub.next_event() {
+                    SubEvent::Timeout => {}
+                    SubEvent::Closed => {
+                        eprintln!("[swarm serve] WARN: link subscription closed — continuing without the link responder");
+                        link_closed = true;
+                    }
+                    SubEvent::Msg(msg) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let accepted = kannaka_memory::link::open_request(keys, &msg.payload, now)
+                            .ok()
+                            .filter(|req| link_seen.admit(now, &req.nonce));
+                        if let (Some(req), Some(reply_to)) = (accepted, msg.reply_to.clone()) {
+                            let top_k = req.top_k as usize;
+                            let beam = kannaka_memory::agent::attention_beam_for_prompt(
+                                sys,
+                                &req.query,
+                                kannaka_memory::agent::DEFAULT_ATTENTION_BEAM,
+                            );
+                            let recall = if beam.is_empty() {
+                                sys.recall(&req.query, top_k)
+                            } else {
+                                sys.recall_with_beam(&beam, &req.query, top_k)
+                            };
+                            let (status, hits) = match recall {
+                                Ok(rs) => (
+                                    kannaka_memory::link::STATUS_OK,
+                                    rs.iter()
+                                        .map(|r| kannaka_memory::link::Hit {
+                                            score: (f64::from(r.similarity).clamp(0.0, 1.0) * 1000.0).round() as u16,
+                                            age_hours: r.age_hours.clamp(0.0, u32::MAX as f64) as u32,
+                                            text: r.content.clone(),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                                Err(_) => (kannaka_memory::link::STATUS_ERROR, Vec::new()),
+                            };
+                            let mut nonce = [0u8; kannaka_memory::link::NONCE_LEN];
+                            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+                            let frame = kannaka_memory::link::seal_reply(keys, &req, now, &nonce, status, &hits);
+                            let _ = lt.reply(&reply_to, &frame);
+                        }
+                    }
+                }
+            }
+            if link_closed {
+                link_sub = None;
+            }
         }
         if last_reactivation_flush.elapsed() >= Duration::from_secs(60) {
             sys.flush_reactivation();
