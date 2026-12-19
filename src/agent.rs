@@ -23,6 +23,29 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// goes long. 512 is enough for a brief, present chat response (~300-400
 /// words) and keeps worst-case turn latency near 10s.
 pub const CHAT_MAX_TOKENS: u32 = 512;
+/// Environment variable that replaces [`CHAT_MAX_TOKENS`] for this process.
+pub const CHAT_MAX_TOKENS_ENV: &str = "KANNAKA_CHAT_MAX_TOKENS";
+/// Bounds for [`CHAT_MAX_TOKENS_ENV`].
+pub const CHAT_MAX_TOKENS_MIN: u32 = 64;
+pub const CHAT_MAX_TOKENS_MAX: u32 = 16_384;
+
+/// The chat-path reply cap: [`CHAT_MAX_TOKENS`] unless `KANNAKA_CHAT_MAX_TOKENS`
+/// holds a whole number, which is then kept within 64..=16384.
+///
+/// A model that thinks before it answers spends the cap on thinking first, so
+/// under 512 it can return no words at all. An operator who seats such a model
+/// raises the cap here. Anything that is not a whole number leaves the default.
+pub fn chat_max_tokens() -> u32 {
+    chat_max_tokens_from(std::env::var(CHAT_MAX_TOKENS_ENV).ok().as_deref())
+}
+
+/// [`chat_max_tokens`] for a given value of the variable.
+pub fn chat_max_tokens_from(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) => n.clamp(CHAT_MAX_TOKENS_MIN, CHAT_MAX_TOKENS_MAX),
+        None => CHAT_MAX_TOKENS,
+    }
+}
 pub const DEFAULT_TOP_K: usize = 8;
 pub const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -1340,7 +1363,7 @@ impl<'a> Default for AskOptions<'a> {
             recall_query: None,
             session_path: None,
             tools: false,
-            max_tokens: Some(CHAT_MAX_TOKENS),
+            max_tokens: Some(chat_max_tokens()),
             arm: PromptArm::Baseline,
             journal: None,
         }
@@ -1889,8 +1912,8 @@ fn chat_turn_inner<F: FnMut(&str)>(
     // --full-recall` instead. Bounded max_tokens so a verbose turn can't
     // blow the per-turn latency budget.
     let response = match on_chunk {
-        Some(cb) => client.send_streaming(system, history, CHAT_MAX_TOKENS, cb)?,
-        None => client.send_with_max(system, history, &[], CHAT_MAX_TOKENS)?,
+        Some(cb) => client.send_streaming(system, history, chat_max_tokens(), cb)?,
+        None => client.send_with_max(system, history, &[], chat_max_tokens())?,
     };
     let blocks = parse_content(&response)?;
     let text = blocks.iter().filter_map(|b| match b {
@@ -2096,6 +2119,18 @@ mod remote_ask_mode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chat_reply_cap_is_512_unless_a_whole_number_says_otherwise() {
+        assert_eq!(chat_max_tokens_from(None), 512);
+        assert_eq!(chat_max_tokens_from(Some("")), 512);
+        assert_eq!(chat_max_tokens_from(Some("lots")), 512);
+        assert_eq!(chat_max_tokens_from(Some("-5")), 512);
+        assert_eq!(chat_max_tokens_from(Some("2048")), 2048);
+        assert_eq!(chat_max_tokens_from(Some(" 4096\n")), 4096);
+        assert_eq!(chat_max_tokens_from(Some("1")), CHAT_MAX_TOKENS_MIN);
+        assert_eq!(chat_max_tokens_from(Some("9999999")), CHAT_MAX_TOKENS_MAX);
+    }
     use serde_json::json;
 
     // #1128: a turn must not start from an empty history when the session

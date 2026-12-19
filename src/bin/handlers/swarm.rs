@@ -1412,7 +1412,7 @@ fn _handle_serve_msg(
         let max_tokens = match mode {
             kannaka_memory::agent::RemoteAskMode::Attention
             | kannaka_memory::agent::RemoteAskMode::NoRecall => {
-                kannaka_memory::agent::CHAT_MAX_TOKENS
+                kannaka_memory::agent::chat_max_tokens()
             }
             kannaka_memory::agent::RemoteAskMode::FullRecall => {
                 kannaka_memory::agent::DEFAULT_MAX_TOKENS
