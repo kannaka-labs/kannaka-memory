@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.17.17] — 2026-12-19
+
+There is no 0.17.16 release. That number belongs to a held bundle of bus privacy changes (#1228 to #1234) that is not released yet, and this release does not contain them.
+
+### `kannaka link`: let one outside service recall from your node, sealed end to end (#1235)
+
+A node's owner can now let one outside service recall from the node's memory. The first user is the Space Child builder, whose build agent can recall from a pass holder's own Kannaka.
+
+`kannaka link new` makes a secret in `<data_dir>/link.key` and prints a link code to hand over. `kannaka link show` prints it again and `kannaka link off` deletes it. While `kannaka swarm serve` runs, it answers recall requests on `KANNAKA.recall.<agent>.link` that are sealed with that secret, and gives no reply to anything else. `kannaka link ask <code> <query>` is the reference client.
+
+Other seats on the bus can read both the subject and the reply inbox, so every request and reply is encrypted (ChaCha20) and authenticated (HMAC-SHA256). A reply is bound to its request. Requests more than 120 seconds off the clock, and repeats, are refused. The link is read-only.
+
+The secret is read when `swarm serve` starts: restart it after `link new` or `link off`. The wire format is `docs/link-protocol.md`, with test vectors shared with the second implementation in the pass service.
+
+### The chat reply cap can be raised: `KANNAKA_CHAT_MAX_TOKENS` (#1238)
+
+The chat path (`ask`, `chat`, and `swarm serve` in its attention and no-recall modes) sends `max_tokens: 512`. A model that thinks before it answers spends that on thinking first, and can return cut replies or no words at all. The default stays 512. `KANNAKA_CHAT_MAX_TOKENS`, a whole number kept within 64 to 16384, replaces it for the process.
+
+### Opt-in activity modulation of the flat medium (research, #1226)
+
+Off by default. Nothing changes unless it is switched on.
+
 ## [0.17.15] — 2026-12-06
 
 ### `kannaka identity` signs in at spacechild.love directly (#1224)
