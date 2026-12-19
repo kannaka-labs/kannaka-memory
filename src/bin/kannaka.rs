@@ -197,6 +197,13 @@ mod handlers_mail;
 #[cfg(feature = "mail")]
 use handlers_mail::handle_mail;
 
+// The link: one outside service recalling from this node, sealed end to end
+// (`kannaka link new|show|off|ask`). Key handling and a request client; never
+// loads the HRM.
+#[cfg(all(feature = "nostr", feature = "nats"))]
+#[path = "handlers/link.rs"]
+mod handlers_link;
+
 #[path = "handlers/reputation.rs"]
 mod handlers_reputation;
 use handlers_reputation::handle_reputation;
@@ -2183,6 +2190,8 @@ fn is_builtin_subcommand(verb: &str) -> bool {
         | "swarm" | "events" | "substrate" | "attention" | "inbox"
         // identity (SpaceChild SSO + inc-1 crypto identity / trust root)
         | "identity"
+        // the link: one outside service recalling from this node, sealed
+        | "link"
         // ADR-0064 native mail (read-only P0)
         | "mail"
         // KAX Compute District (signed wakes/grants, roster, events)
@@ -2848,6 +2857,11 @@ fn main() {
         // (keep it out of the 21 MB load below).
         "identity" => {
             handle_identity(&args[command_start..]);
+            return;
+        }
+        #[cfg(all(feature = "nostr", feature = "nats"))]
+        "link" => {
+            handlers_link::handle_link(&cfg, &args[command_start..]);
             return;
         }
         // inc-1 corroboration trust model: operator inspection of the

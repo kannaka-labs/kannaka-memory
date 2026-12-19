@@ -519,6 +519,22 @@ EXAMPLE:
         // Step 1 of cryptographic swarm-agent identity: register/login
         // against spacechild-auth, tokens stored in <data_dir>/identity.json.
         .subcommand(
+            Command::new("link")
+                .about("Let one outside service recall from this node, sealed end to end: new | show | off | ask")
+                .long_about(
+                    "kannaka link: let one outside service (for example the Space Child builder) recall from this node's memory.\n\n  \
+                     new [--replace]   make a link secret and print the link code to hand over\n  \
+                     show              print the link code again\n  \
+                     off               delete the secret; the link stops once `swarm serve` restarts\n  \
+                     ask <code> <query> [--top-k N] [--timeout SECS] [--nats-url URL]\n                    \
+                     recall from a linked node, as the service would\n\n\
+                     The link is read-only and every request and reply is encrypted and authenticated with the secret,\n\
+                     so other seats on the bus cannot read them. `kannaka swarm serve` does the answering.\n\
+                     The format is docs/link-protocol.md.",
+                )
+                .arg(Arg::new("args").trailing_var_arg(true).allow_hyphen_values(true).num_args(0..)),
+        )
+        .subcommand(
             Command::new("identity")
                 .about("Agent identity: register/login/whoami/logout (SpaceChild SSO) + keygen/pubkey/enroll-seed/vouch/revoke (inc-1 crypto identity + corroboration trust root)")
                 .long_about(
