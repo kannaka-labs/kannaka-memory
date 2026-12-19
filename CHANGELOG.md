@@ -14,6 +14,10 @@ Other seats on the bus can read both the subject and the reply inbox, so every r
 
 The secret is read when `swarm serve` starts: restart it after `link new` or `link off`. The wire format is `docs/link-protocol.md`, with test vectors shared with the second implementation in the pass service.
 
+### The chat reply cap can be raised: `KANNAKA_CHAT_MAX_TOKENS` (#1238)
+
+The chat path (`ask`, `chat`, and `swarm serve` in its attention and no-recall modes) sends `max_tokens: 512`. A model that thinks before it answers spends that on thinking first, and can return cut replies or no words at all. The default stays 512. `KANNAKA_CHAT_MAX_TOKENS`, a whole number kept within 64 to 16384, replaces it for the process.
+
 ### Opt-in activity modulation of the flat medium (research, #1226)
 
 Off by default. Nothing changes unless it is switched on.
