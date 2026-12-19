@@ -373,13 +373,13 @@ pub(crate) fn handle_ask(
     // For KANNAKA_ASK_LOG: the mode name the served path would report, and the
     // max_tokens cap each branch below runs with.
     let (mode_used, max_tokens) = if no_recall {
-        ("no_recall", kannaka_memory::agent::CHAT_MAX_TOKENS)
+        ("no_recall", kannaka_memory::agent::chat_max_tokens())
     } else if full_recall && no_tools {
         ("full_recall_no_tools", kannaka_memory::agent::DEFAULT_MAX_TOKENS)
     } else if full_recall {
         ("full_recall", kannaka_memory::agent::DEFAULT_MAX_TOKENS)
     } else {
-        ("attention", kannaka_memory::agent::CHAT_MAX_TOKENS)
+        ("attention", kannaka_memory::agent::chat_max_tokens())
     };
     let started = std::time::Instant::now();
 
