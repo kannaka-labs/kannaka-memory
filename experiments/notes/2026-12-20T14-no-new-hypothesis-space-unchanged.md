@@ -1,0 +1,1 @@
+No new hypothesis worth a trial this fire: sibling-dep layout OK, but the recent L5 rows (fitness ~0.02-0.10) sit far below the 0.18 baseline in the prompt, so the stored baseline is stale and a comparison against it would be meaningless. No code changes, no trials run.
