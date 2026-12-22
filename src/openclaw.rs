@@ -2168,7 +2168,7 @@ impl KannakaMemorySystem {
     /// batch `expires` field, a write-time supersession reflex) is not an
     /// answer any more. Stores that never stamp `expires_at` — every store
     /// before this landed — see no change.
-    fn recall_drops_expired() -> bool {
+    pub(crate) fn recall_drops_expired() -> bool {
         !matches!(
             std::env::var("KANNAKA_RECALL_EXPIRED").ok().as_deref().map(str::trim),
             Some("keep") | Some("0") | Some("off") | Some("false")
@@ -2176,7 +2176,7 @@ impl KannakaMemorySystem {
     }
 
     /// Superseded before `as_of`: the row exists, but it is no longer current.
-    fn expired_as_of(m: &crate::memory::HyperMemory, as_of: chrono::DateTime<Utc>) -> bool {
+    pub(crate) fn expired_as_of(m: &crate::memory::HyperMemory, as_of: chrono::DateTime<Utc>) -> bool {
         matches!(m.expires_at, Some(exp) if exp <= as_of)
     }
 

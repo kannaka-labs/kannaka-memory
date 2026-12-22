@@ -1,10 +1,18 @@
-//! A memory row as it leaves on the bus in a recall or neighbours reply.
+//! What may leave this node in an answer to someone else: the open recall and
+//! neighbours subjects, and the sealed link.
 //!
 //! `KANNAKA.recall.<agent>` and `KANNAKA.neighbors.<agent>` answer with full
-//! memory text. Two kinds of row must not travel that way: a private message,
-//! and a memory that has been retracted (muted). Each goes out as its id and
-//! strength and nothing else, with a marker saying text was withheld and why.
-//! Neither can be the anchor of a neighbours request.
+//! memory text. Two kinds of memory must not travel that way: a private
+//! message, and a memory that has been retracted (muted). A row a dream made
+//! must not either: it quotes the memories it came from, and the store does
+//! not keep which ones they were.
+//!
+//! [`recall_open`] takes these out BEFORE the search, not after it. A row
+//! left out afterwards still shows: it takes a place, or it is the only match
+//! for a word, and a caller who tries one word at a time learns which words
+//! are in a memory held back. For the same reason the caller is not told that
+//! something was left out. None of these can be the anchor of a neighbours
+//! request. [`row`] checks again as each row is written.
 //!
 //! This is about what leaves on the bus. A local recall is untouched: a
 //! retracted memory is still returned there with its text, marked, beside
@@ -18,6 +26,8 @@
 //! directly.
 
 use crate::attribution::PREFIX_SAID_PRIVATELY;
+use crate::memory::HyperMemory;
+use crate::openclaw::{KannakaMemorySystem, RecallResult, SystemError};
 
 /// Key present on a row whose text was held back; its value says why.
 pub const WITHHELD_KEY: &str = "content_withheld";
@@ -45,18 +55,66 @@ pub fn withheld_reason(content: &str, retracted: bool) -> Option<&'static str> {
     }
 }
 
+/// The memories an answer to someone else may be made from. Facet rows are left
+/// out because each is a piece of a memory that is judged whole, and carries
+/// no label of its own. Expired and bookkeeping rows are never an answer.
+/// Call `refresh_retractions` on the store first.
+fn open_memories(sys: &KannakaMemorySystem) -> Result<Vec<&HyperMemory>, SystemError> {
+    let store = &sys.engine.store;
+    let facets = store.facet_row_ids();
+    let as_of = KannakaMemorySystem::recall_drops_expired().then(crate::medium::hemisphere::recall_now);
+    let mut open = sys.all_memories()?;
+    open.retain(|m| {
+        withheld_reason(&m.content, store.is_muted(&m.id)).is_none()
+            && !m.hallucinated
+            && !facets.contains(&m.id)
+            && !m.content.starts_with("__consolidation")
+            && !as_of.is_some_and(|at| KannakaMemorySystem::expired_as_of(m, at))
+    });
+    Ok(open)
+}
+
+/// Recall for someone else: up to `top_k` memories, searched among those that
+/// may leave and no others. The held-back ones are not scored, so they change
+/// neither the answer nor their own strength.
+///
+/// `by_words` tries the memories that share a word with the query first, as
+/// the recall and link subjects do. Without it, or when no word matches, every
+/// memory that may leave is scored.
+pub fn recall_open(
+    sys: &mut KannakaMemorySystem,
+    query: &str,
+    top_k: usize,
+    by_words: bool,
+) -> Result<Vec<RecallResult>, SystemError> {
+    sys.engine.store.refresh_retractions();
+    let open = open_memories(sys)?;
+    let mut beam = Vec::new();
+    if by_words {
+        beam = crate::agent::attention_beam_among(&open, query, crate::agent::DEFAULT_ATTENTION_BEAM);
+    }
+    if beam.is_empty() {
+        beam = open.iter().map(|m| m.id).collect();
+    }
+    let mut rows = sys.recall_with_beam(&beam, query, top_k)?;
+    // A retraction written since the search began.
+    rows.retain(|r| withheld_reason(&r.content, r.retracted.is_some()).is_none());
+    rows.truncate(top_k);
+    Ok(rows)
+}
+
 /// The text a neighbours request may anchor on, by memory id. `None` for an
-/// id that is not in the store, for a private message and for a retracted
-/// memory alike, so the caller gives all three the same answer and a refusal
-/// does not confirm that the id exists. Re-reads the retractions first, so a
+/// id that is not in the store, for a private message, for a retracted memory,
+/// for a row a dream made and for a facet row alike, so the caller gives all
+/// the same answer and a refusal does not confirm that the id exists. Re-reads the retractions first, so a
 /// retraction or a withdrawal written since the last recall counts.
 pub fn anchor_text(store: &mut dyn crate::store::MediumBackend, id: &uuid::Uuid) -> Option<String> {
     store.refresh_retractions();
-    if store.is_muted(id) {
+    if store.is_muted(id) || store.facet_row_ids().contains(id) {
         return None;
     }
     let m = store.get(id).ok().flatten()?;
-    if is_private(&m.content) {
+    if is_private(&m.content) || m.hallucinated {
         return None;
     }
     Some(m.content.clone())
@@ -186,7 +244,7 @@ mod tests {
         (sys, dir)
     }
 
-    /// What a responder sends for a recall: every result through [`row`].
+    /// Every result of her own recall through [`row`], the last check.
     fn sent(sys: &mut crate::openclaw::KannakaMemorySystem, q: &str) -> Vec<serde_json::Value> {
         sys.recall(q, 5)
             .unwrap()
@@ -274,6 +332,32 @@ mod tests {
         assert_eq!(anchor_text(&mut *sys.engine.store, &wrong), None);
         test_write(&sidecar, Kind::Withdraw, wrong, WRONG, None);
         assert_eq!(anchor_text(&mut *sys.engine.store, &wrong).as_deref(), Some(WRONG));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A facet row holds one sentence of a memory without the label at its
+    /// start. It is not searched, so its words are not found either.
+    #[test]
+    fn the_pieces_of_a_private_message_are_not_searched() {
+        let _on = crate::facet::decompose_for_test(true);
+        let (mut sys, dir) = temp_sys("facets");
+        sys.remember(&format!(
+            "{PRIVATE}. The zebrafinch keeper hid the brass key under the stair. \
+             The harbour master never learned where the lantern went."
+        ))
+        .unwrap();
+        let open = "bread is baked before sunrise";
+        sys.remember(open).unwrap();
+        let pieces = sys.engine.store.facet_row_ids();
+        assert!(!pieces.is_empty(), "the message was not split, so this test shows nothing");
+        for id in &pieces {
+            assert_eq!(anchor_text(&mut *sys.engine.store, id), None);
+        }
+        for by_words in [true, false] {
+            let rows = recall_open(&mut sys, "brass key lantern", 5, by_words).unwrap();
+            let texts: Vec<&str> = rows.iter().map(|r| r.content.as_str()).collect();
+            assert_eq!(texts, [open]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

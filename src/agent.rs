@@ -1696,14 +1696,23 @@ pub fn attention_beam_for_prompt(
     prompt: &str,
     beam_size: usize,
 ) -> Vec<uuid::Uuid> {
+    match sys.all_memories() {
+        Ok(memories) => attention_beam_among(&memories, prompt, beam_size),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`attention_beam_for_prompt`] over `memories` only, for a caller that may
+/// not match words in the others (`crate::bus_rows::recall_open`).
+pub fn attention_beam_among(
+    memories: &[&crate::memory::HyperMemory],
+    prompt: &str,
+    beam_size: usize,
+) -> Vec<uuid::Uuid> {
     let prompt_tokens = tokenize(prompt);
     if prompt_tokens.is_empty() {
         return Vec::new();
     }
-    let memories = match sys.all_memories() {
-        Ok(m) => m,
-        Err(_) => return Vec::new(),
-    };
     // Score every memory by token-overlap count. Ties broken by recency
     // (memories carry created_at).
     let mut scored: Vec<(uuid::Uuid, usize, chrono::DateTime<chrono::Utc>)> = memories
