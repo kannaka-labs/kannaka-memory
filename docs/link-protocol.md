@@ -96,6 +96,8 @@ A request that fails any step gets **no reply**. The node does not say which ste
 
 For an accepted request the node recalls up to `top_k` memories for the query and replies with a frame of kind `02` and a fresh nonce.
 
+Three kinds of memory are never among the hits: a private message, a memory that has been retracted, and a row that a dream made (it quotes other memories, and the node does not keep which ones). They are taken out before the search, so they use no place, and a word found only in one of them gets the answer a word found nowhere gets. The caller is not told that anything was held back. `src/bus_rows.rs` decides which memories these are, here and for the open recall and neighbours subjects.
+
 ## Receiving a reply (the caller)
 
 The caller accepts a frame only if the frame checks (step 1 with kind `02`, then step 2 with `Km_rep`) hold, the first 12 plaintext bytes equal the nonce of the request it sent, and the plaintext satisfies the reply constraints. Anything else is treated as no reply.
@@ -120,6 +122,7 @@ Properties 1, 2, 3, 5, 6, 7 and 8 are properties of this format alone and are th
 
 - **Traffic analysis.** Who talks to whom, when, and how much is visible to the broker and to other seats.
 - **A stolen code.** Whoever holds the link code can recall from the node until the owner runs `kannaka link off` or `kannaka link new --replace`. There is no forward secrecy: a recorded exchange can be read by someone who later obtains the code.
+- **Private words told elsewhere.** The node knows a private message by the label at the start of the memory. A memory without that label that repeats what was said in private is sent like any other.
 - **What the caller does next.** The caller reads the recalled memories in the clear. The owner is trusting the service, as with any password.
 - **Availability.** Another seat can flood the subject. The node's cost for each bad frame is one HMAC.
 - **Clocks.** A node or caller whose clock is more than 120 seconds off cannot use a link.

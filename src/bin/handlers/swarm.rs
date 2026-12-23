@@ -746,43 +746,7 @@ pub(crate) fn handle_swarm_serve(
                         .unwrap_or(8)
                         .min(100) as usize;
                     if let (false, Some(reply)) = (query.is_empty(), reply_to) {
-                        let beam = kannaka_memory::agent::attention_beam_for_prompt(
-                            sys,
-                            &query,
-                            kannaka_memory::agent::DEFAULT_ATTENTION_BEAM,
-                        );
-                        let recall = if beam.is_empty() {
-                            sys.recall(&query, top_k) // cold/small HRM fallback
-                        } else {
-                            sys.recall_with_beam(&beam, &query, top_k)
-                        };
-                        let results: Vec<serde_json::Value> = recall
-                            .map(|rs| {
-                                rs.iter()
-                                    .map(|r| {
-                                        // Include the memory's wave phase so swarm-side
-                                        // sensemaking (contradiction detection) can use the
-                                        // wave-native stance signal across peers (ADR-0035).
-                                        let phase = sys
-                                            .engine
-                                            .store
-                                            .get(&r.id)
-                                            .ok()
-                                            .flatten()
-                                            .map(|m| m.phase)
-                                            .unwrap_or(0.0);
-                                        serde_json::json!({
-                                            "id": r.id.to_string(),
-                                            "content": r.content,
-                                            "similarity": r.similarity,
-                                            "strength": r.strength,
-                                            "age_hours": r.age_hours,
-                                            "phase": phase,
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let results = _recall_rows(sys, &query, top_k);
                         if let Some(ref rt) = recall_transport {
                             let payload = serde_json::json!({ "from": agent_id, "query": query, "results": results });
                             let _ = rt.reply(&reply, payload.to_string().as_bytes());
@@ -864,28 +828,8 @@ pub(crate) fn handle_swarm_serve(
                             .ok()
                             .filter(|req| link_seen.admit(now, &req.nonce));
                         if let (Some(req), Some(reply_to)) = (accepted, msg.reply_to.clone()) {
-                            let top_k = req.top_k as usize;
-                            let beam = kannaka_memory::agent::attention_beam_for_prompt(
-                                sys,
-                                &req.query,
-                                kannaka_memory::agent::DEFAULT_ATTENTION_BEAM,
-                            );
-                            let recall = if beam.is_empty() {
-                                sys.recall(&req.query, top_k)
-                            } else {
-                                sys.recall_with_beam(&beam, &req.query, top_k)
-                            };
-                            let (status, hits) = match recall {
-                                Ok(rs) => (
-                                    kannaka_memory::link::STATUS_OK,
-                                    rs.iter()
-                                        .map(|r| kannaka_memory::link::Hit {
-                                            score: (f64::from(r.similarity).clamp(0.0, 1.0) * 1000.0).round() as u16,
-                                            age_hours: r.age_hours.clamp(0.0, u32::MAX as f64) as u32,
-                                            text: r.content.clone(),
-                                        })
-                                        .collect::<Vec<_>>(),
-                                ),
+                            let (status, hits) = match _link_hits(sys, &req.query, req.top_k as usize) {
+                                Ok(hits) => (kannaka_memory::link::STATUS_OK, hits),
                                 Err(_) => (kannaka_memory::link::STATUS_ERROR, Vec::new()),
                             };
                             let mut nonce = [0u8; kannaka_memory::link::NONCE_LEN];
@@ -930,7 +874,13 @@ pub(crate) fn recalled_ids(results: &[serde_json::Value]) -> (Vec<uuid::Uuid>, V
         .iter()
         .filter_map(|r| {
             let id = r.get("id")?.as_str()?.parse::<uuid::Uuid>().ok()?;
-            let sim = r.get("similarity").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            // A withheld row (`bus_rows`) carries its strength and no
+            // similarity. A recall sets both to the same number.
+            let sim = r
+                .get("similarity")
+                .or_else(|| r.get("strength"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
             Some((id, sim))
         })
         .unzip()
@@ -945,6 +895,65 @@ pub(crate) fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The rows of one `KANNAKA.recall.<agent_id>` reply.
+///
+/// Full text, and only memories that may leave: a private message, a retracted
+/// memory and a row a dream made are not searched, whoever asks. A request
+/// does not prove who sent it (see `kannaka_memory::bus_rows`).
+#[cfg(feature = "nats")]
+fn _recall_rows(
+    sys: &mut kannaka_memory::openclaw::KannakaMemorySystem,
+    query: &str,
+    top_k: usize,
+) -> Vec<serde_json::Value> {
+    kannaka_memory::bus_rows::recall_open(sys, query, top_k, true)
+        .map(|rs| {
+            rs.iter()
+                .map(|r| {
+                    // Include the memory's wave phase so swarm-side
+                    // sensemaking (contradiction detection) can use the
+                    // wave-native stance signal across peers (ADR-0035).
+                    let phase = sys
+                        .engine
+                        .store
+                        .get(&r.id)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.phase)
+                        .unwrap_or(0.0);
+                    kannaka_memory::bus_rows::result_row(
+                        r,
+                        serde_json::json!({
+                            "similarity": r.similarity,
+                            "age_hours": r.age_hours,
+                            "phase": phase,
+                        }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The hits of one link reply: the same recall as [`_recall_rows`], in the
+/// link's own shape.
+#[cfg(all(feature = "nats", feature = "nostr"))]
+fn _link_hits(
+    sys: &mut kannaka_memory::openclaw::KannakaMemorySystem,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<kannaka_memory::link::Hit>, kannaka_memory::openclaw::SystemError> {
+    let rs = kannaka_memory::bus_rows::recall_open(sys, query, top_k, true)?;
+    Ok(rs
+        .iter()
+        .map(|r| kannaka_memory::link::Hit {
+            score: (f64::from(r.similarity).clamp(0.0, 1.0) * 1000.0).round() as u16,
+            age_hours: r.age_hours.clamp(0.0, u32::MAX as f64) as u32,
+            text: r.content.clone(),
+        })
+        .collect())
 }
 
 /// Build the reply for one `KANNAKA.neighbors.<agent_id>` request.
@@ -973,9 +982,13 @@ fn _neighbors_reply(
     // else falls back to `query`. Mirrors the CLI's precedence.
     let id_str = req.get("id").and_then(|v| v.as_str());
     let (query, anchor) = match id_str.and_then(|s| s.parse::<uuid::Uuid>().ok()) {
-        Some(uuid) => match sys.engine.store.get(&uuid) {
-            Ok(Some(m)) => (m.content.clone(), serde_json::json!({ "id": uuid.to_string() })),
-            _ => {
+        // What sits next to a private message or a retracted memory says
+        // something about its words, so neither is an anchor on the bus.
+        // Both get the answer a missing id gets, word for word, so the
+        // refusal does not confirm that the id exists.
+        Some(uuid) => match kannaka_memory::bus_rows::anchor_text(&mut *sys.engine.store, &uuid) {
+            Some(text) => (text, serde_json::json!({ "id": uuid.to_string() })),
+            None => {
                 return serde_json::json!({
                     "from": agent_id,
                     "error": format!("memory {uuid} not found"),
@@ -999,19 +1012,19 @@ fn _neighbors_reply(
         }
     };
 
-    match sys.recall(&query, top_k) {
+    match kannaka_memory::bus_rows::recall_open(sys, &query, top_k, false) {
         Ok(results) => {
             let neighbors: Vec<serde_json::Value> = results
                 .iter()
                 .map(|m| {
-                    serde_json::json!({
-                        "id": m.id.to_string(),
-                        "content": m.content,
-                        "similarity": m.similarity,
-                        "strength": m.strength,
-                        "age_hours": m.age_hours,
-                        "layer": m.layer,
-                    })
+                    kannaka_memory::bus_rows::result_row(
+                        m,
+                        serde_json::json!({
+                            "similarity": m.similarity,
+                            "age_hours": m.age_hours,
+                            "layer": m.layer,
+                        }),
+                    )
                 })
                 .collect();
             serde_json::json!({ "from": agent_id, "anchor": anchor, "neighbors": neighbors })
@@ -3686,11 +3699,307 @@ mod recall_event_tests {
         assert_eq!(sims, vec![0.9, 0.7]);
     }
 
+    /// A private or retracted row has no text and no similarity. It is still
+    /// named in the event, at the strength it went out with.
+    #[test]
+    fn recalled_ids_names_a_withheld_row_at_its_strength() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let rows = vec![
+            serde_json::json!({"id": a.to_string(), "strength": 0.5, "content_withheld": "private"}),
+            serde_json::json!({"id": b.to_string()}),
+        ];
+        assert_eq!(recalled_ids(&rows), (vec![a, b], vec![0.5, 0.0]));
+    }
+
     #[test]
     fn query_hash_is_sha256_hex() {
         assert_eq!(
             sha256_hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+}
+
+/// A private message never leaves in a recall or neighbours reply as text.
+#[cfg(all(test, feature = "nats"))]
+mod private_rows_on_the_bus_tests {
+    use super::{_neighbors_reply, _recall_rows};
+    use kannaka_memory::hrm_store::HrmStore;
+    use kannaka_memory::openclaw::KannakaMemorySystem;
+    use kannaka_memory::{Codebook, EncodingPipeline, SimpleHashEncoder};
+
+    const PRIVATE: &str = "[Provenance: said in a private message under my name on nostr at \
+                           2026-12-10T10:00:00Z] the quillwort ferry leaves the zebrafinch pier at nine";
+    const OPEN: &str = "the quillwort ferry timetable is pinned at the harbour office door";
+
+    fn pipeline() -> EncodingPipeline {
+        EncodingPipeline::new(
+            Box::new(SimpleHashEncoder::new(384, 42)),
+            Codebook::new(384, kannaka_memory::WAVEFRONT_DIM, 42),
+        )
+    }
+
+    /// A throwaway store holding one private message and one ordinary memory
+    /// about the same thing. Never publishes.
+    fn sys_with_both() -> (tempfile::TempDir, KannakaMemorySystem, uuid::Uuid, uuid::Uuid) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HrmStore::new(pipeline(), dir.path().join("kannaka.hrm"));
+        let mut sys = KannakaMemorySystem::init_with_store_and_pipeline(
+            dir.path().to_path_buf(),
+            Box::new(store),
+            pipeline(),
+        )
+        .unwrap();
+        sys.set_swarm_publish(false);
+        let private = sys.remember(PRIVATE).unwrap();
+        let open = sys.remember(OPEN).unwrap();
+        (dir, sys, private, open)
+    }
+
+    fn row<'a>(rows: &'a [serde_json::Value], id: &uuid::Uuid) -> &'a serde_json::Value {
+        let id = id.to_string();
+        rows.iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("no row for {id} in {rows:?}"))
+    }
+
+    /// The texts of a recall or neighbours reply, sorted.
+    fn texts(rows: &[serde_json::Value]) -> Vec<String> {
+        let mut t: Vec<String> =
+            rows.iter().map(|r| r["content"].as_str().expect("a row with no text").to_string()).collect();
+        t.sort_unstable();
+        t
+    }
+
+    fn neighbour_texts(sys: &mut KannakaMemorySystem, query: &str) -> Vec<String> {
+        let req = serde_json::json!({ "query": query, "top_k": 8 });
+        let reply = _neighbors_reply(sys, "agent-a", req.to_string().as_bytes());
+        texts(reply["neighbors"].as_array().expect("neighbors"))
+    }
+
+    const PLAIN: [&str; 4] = [
+        "bread is baked before sunrise",
+        "the library closes early on friday",
+        "a red kite circled the hill",
+        "rain filled the old stone basin",
+    ];
+
+    /// A word that is only in a private message gets the answer a word found
+    /// nowhere gets, so trying words one by one shows nothing.
+    #[test]
+    fn a_word_only_in_a_private_message_answers_like_a_word_found_nowhere() {
+        let answers = |word: &str| {
+            let (_dir, mut sys, _, _) = sys_with_both();
+            for p in PLAIN {
+                sys.remember(p).unwrap();
+            }
+            let mut all = vec![texts(&_recall_rows(&mut sys, word, 8)), neighbour_texts(&mut sys, word)];
+            #[cfg(feature = "nostr")]
+            {
+                let mut link = over_the_link(&mut sys, word, 8);
+                link.sort_unstable();
+                all.push(link);
+            }
+            all
+        };
+        let nowhere = answers("xylophone");
+        for a in &nowhere {
+            assert_eq!(a.len(), PLAIN.len() + 1, "{a:?}");
+        }
+        for word in ["zebrafinch", "nostr"] {
+            assert_eq!(answers(word), nowhere, "{word}");
+        }
+    }
+
+    /// Answering someone else strengthens what was sent and nothing more.
+    #[test]
+    fn memories_that_are_not_sent_keep_their_strength() {
+        let (_dir, mut sys, _, _) = sys_with_both();
+        for i in 0..12 {
+            sys.remember(&format!("{PRIVATE} and again on day {i}")).unwrap();
+            sys.remember(&format!("a quillwort ferry poster hangs in window {i}")).unwrap();
+        }
+        for query in ["quillwort ferry", "xylophone"] {
+            let state = |sys: &KannakaMemorySystem| -> std::collections::HashMap<uuid::Uuid, (u32, u64)> {
+                sys.all_memories()
+                    .unwrap()
+                    .iter()
+                    .map(|m| (m.id, (m.amplitude.to_bits(), m.retrieval_count as u64)))
+                    .collect()
+            };
+            let before = state(&sys);
+            let sent: Vec<String> = _recall_rows(&mut sys, query, 3)
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(sent.len(), 3);
+            for (id, was) in state(&sys) {
+                if !sent.contains(&id.to_string()) {
+                    assert_eq!(was, before[&id], "{query}: {id} was not sent and changed");
+                }
+            }
+        }
+    }
+
+    /// A dream row quotes its parents, and the store does not keep which they
+    /// were, so none is sent.
+    #[test]
+    fn a_row_a_dream_made_is_not_sent() {
+        let (_dir, mut sys, _, open) = sys_with_both();
+        let dream = format!("[hallucination] Synthesis of: {OPEN} | bread");
+        let id = sys.hallucinate(&dream, &[open]).unwrap();
+        for query in ["quillwort ferry", "xylophone"] {
+            assert_eq!(texts(&_recall_rows(&mut sys, query, 8)), [OPEN]);
+            assert_eq!(neighbour_texts(&mut sys, query), [OPEN]);
+            #[cfg(feature = "nostr")]
+            assert_eq!(over_the_link(&mut sys, query, 8), [OPEN]);
+        }
+        let req = serde_json::json!({ "id": id.to_string() });
+        let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        assert!(reply["error"].as_str().unwrap().contains("not found"), "{reply}");
+    }
+
+    fn assert_no_private_words(wire: &str) {
+        for w in ["zebrafinch", "pier at nine", "private message", "nostr"] {
+            assert!(!wire.contains(w), "`{w}` reached the wire: {wire}");
+        }
+    }
+
+    #[test]
+    fn recall_leaves_a_private_message_out_and_sends_the_other_with_its_text() {
+        let (_dir, mut sys, _, open) = sys_with_both();
+        let rows = _recall_rows(&mut sys, "quillwort ferry", 10);
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let o = row(&rows, &open);
+        assert_eq!(o["content"], OPEN);
+        assert!(o.get("similarity").is_some() && o.get("phase").is_some());
+        assert_no_private_words(&serde_json::Value::Array(rows).to_string());
+    }
+
+    #[test]
+    fn neighbours_leave_a_private_message_out_and_send_the_other_with_its_text() {
+        let (_dir, mut sys, _, open) = sys_with_both();
+        let req = serde_json::json!({ "query": "quillwort ferry", "top_k": 10 });
+        let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        let rows = reply["neighbors"].as_array().expect("neighbors").clone();
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(row(&rows, &open)["content"], OPEN);
+        assert_no_private_words(&reply.to_string());
+    }
+
+    #[test]
+    fn a_private_message_is_not_an_anchor_for_neighbours_and_an_ordinary_memory_is() {
+        let (_dir, mut sys, private, open) = sys_with_both();
+
+        let req = serde_json::json!({ "id": private.to_string() });
+        let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        assert!(reply.get("neighbors").is_none(), "{reply}");
+        assert_no_private_words(&reply.to_string());
+
+        // The refusal is the answer a missing id gets, with only the id
+        // differing: nothing in it says the memory exists.
+        let missing = uuid::Uuid::new_v4();
+        let req = serde_json::json!({ "id": missing.to_string() });
+        let absent = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        assert_eq!(
+            reply.to_string().replace(&private.to_string(), "ID"),
+            absent.to_string().replace(&missing.to_string(), "ID"),
+        );
+        assert!(absent["error"].as_str().unwrap().contains("not found"), "{absent}");
+
+        let req = serde_json::json!({ "id": open.to_string() });
+        let reply = _neighbors_reply(&mut sys, "agent-a", req.to_string().as_bytes());
+        assert!(reply["neighbors"].is_array(), "{reply}");
+        assert_no_private_words(&reply.to_string());
+    }
+
+    // ---- the sealed link ----
+
+    /// Seal the hits as the link responder does and open them as the caller
+    /// does: what these tests check is what the caller can read.
+    #[cfg(feature = "nostr")]
+    fn over_the_link(sys: &mut KannakaMemorySystem, query: &str, top_k: u8) -> Vec<String> {
+        use kannaka_memory::link::{open_reply, open_request, seal_reply, seal_request, Keys, STATUS_OK};
+        let (keys, now, nonce) = (Keys::derive(&[7u8; 32]), 1_800_000_000, [1u8; 12]);
+        let frame = seal_request(&keys, now, &nonce, top_k, query).unwrap();
+        let req = open_request(&keys, &frame, now).unwrap();
+        let hits = super::_link_hits(sys, &req.query, req.top_k as usize).unwrap();
+        let reply = seal_reply(&keys, &req, now, &[2u8; 12], STATUS_OK, &hits);
+        let opened = open_reply(&keys, &reply, &nonce).unwrap();
+        opened.hits.into_iter().map(|h| h.text).collect()
+    }
+
+    #[cfg(feature = "nostr")]
+    #[test]
+    fn the_link_leaves_a_private_message_out_and_sends_the_other() {
+        let (_dir, mut sys, _, _) = sys_with_both();
+        // A query with words in common takes the beam, one without takes the
+        // full recall.
+        assert_eq!(over_the_link(&mut sys, "quillwort ferry", 8), [OPEN]);
+        assert_eq!(over_the_link(&mut sys, "xylophone", 8), [OPEN]);
+        // She herself still recalls it, words and all.
+        assert!(sys.recall("quillwort ferry", 8).unwrap().iter().any(|r| r.content == PRIVATE));
+    }
+
+    #[cfg(feature = "nostr")]
+    #[test]
+    fn private_messages_do_not_use_up_the_places_of_other_hits_on_the_link() {
+        let (_dir, mut sys, _, _) = sys_with_both();
+        // Private messages that answer the query better than anything else.
+        for i in 0..20 {
+            sys.remember(&format!(
+                "[Provenance: said in a private message under my name on nostr at \
+                 2026-12-10T11:{i:02}:00Z] quillwort ferry"
+            ))
+            .unwrap();
+        }
+        for place in ["bakery", "library", "chapel"] {
+            sys.remember(&format!("a quillwort ferry poster hangs in the {place} window")).unwrap();
+        }
+        let query = "what was said in a private message on nostr about the quillwort ferry";
+        // The premise: the first three places all go to private messages.
+        let beam = kannaka_memory::agent::attention_beam_for_prompt(&sys, query, 64);
+        let plain = sys.recall_with_beam(&beam, query, 3).unwrap();
+        assert!(plain.iter().all(|r| r.content.contains("private message")), "{plain:?}");
+
+        let texts = over_the_link(&mut sys, query, 3);
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_no_private_words(&texts.join("\n"));
+    }
+
+    #[cfg(feature = "nostr")]
+    #[test]
+    fn the_link_leaves_a_retracted_memory_out_and_sends_the_one_that_corrects_it() {
+        use kannaka_memory::retraction::{content_hash, sidecar_path, Kind, Record, GENESIS};
+        let (dir, mut sys, _, open) = sys_with_both();
+        let right = "the harbour office moved the timetable to the chapel";
+        let right_id = sys.remember(right).unwrap();
+        sys.save().unwrap();
+        assert!(over_the_link(&mut sys, "quillwort ferry", 8).iter().any(|t| t == OPEN));
+
+        // One record, as `kannaka retract` writes it. Not through `append`:
+        // only that command may hold the authority it asks for.
+        let record = Record {
+            kind: Kind::Retract,
+            id: open,
+            content_hash: content_hash(OPEN),
+            corrected_by: Some(right_id),
+            by: "test".into(),
+            at: "2026-12-04T12:00:00Z".into(),
+            why: "a test".into(),
+            prev: GENESIS.into(),
+        };
+        let line = serde_json::to_string(&record).unwrap() + "\n";
+        std::fs::write(sidecar_path(&dir.path().join("kannaka.hrm")), line).unwrap();
+
+        // The other memory takes its place, and no reply says one was held back.
+        for top_k in [1, 8] {
+            assert_eq!(over_the_link(&mut sys, "quillwort ferry", top_k), [right]);
+        }
+        assert_eq!(texts(&_recall_rows(&mut sys, "quillwort ferry", 8)), [right]);
+        assert_eq!(neighbour_texts(&mut sys, "quillwort ferry"), [right]);
     }
 }
