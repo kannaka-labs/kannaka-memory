@@ -1290,15 +1290,25 @@ fn _handle_serve_msg(
     let journal_shown = ask_journal
         .map(|j| j.select(text, chrono::Utc::now()))
         .unwrap_or_default();
+    let lite = kannaka_memory::agent::ask_lite();
+    let journal_shown = if lite {
+        journal_shown.into_iter().rev().take(1).collect::<Vec<_>>()
+    } else {
+        journal_shown
+    };
     let journal_section = ask_journal.and_then(|j| j.prompt_section(&journal_shown));
     // Her said-memories that the last dream found in destructive interference,
     // shown when she is asked about conflicts. Rides in the same section slot.
     let journal_section = match (
         journal_section,
-        kannaka_memory::ask_journal::said_conflicts_section(
-            &kannaka_memory::config::KannakaConfig::data_dir(),
-            text,
-        ),
+        if lite {
+            None
+        } else {
+            kannaka_memory::ask_journal::said_conflicts_section(
+                &kannaka_memory::config::KannakaConfig::data_dir(),
+                text,
+            )
+        },
     ) {
         (Some(j), Some(c)) => Some(format!("{j}
 

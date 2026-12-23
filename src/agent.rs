@@ -23,6 +23,23 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// goes long. 512 is enough for a brief, present chat response (~300-400
 /// words) and keeps worst-case turn latency near 10s.
 pub const CHAT_MAX_TOKENS: u32 = 512;
+
+/// `KANNAKA_ASK_LITE=1`: a resident-sized ask prompt for slow (CPU) models.
+/// Only `swarm serve` reads it. Recall keeps [`LITE_TOP_K`] memories, each cut
+/// to [`LITE_MEMORY_CHARS`] in the prompt (the reply's context keeps them
+/// whole), and the serve loop shows only the newest journal row.
+pub const LITE_ENV: &str = "KANNAKA_ASK_LITE";
+/// Memories surfaced into a lite prompt.
+pub const LITE_TOP_K: usize = 3;
+/// Characters of each memory a lite prompt carries.
+pub const LITE_MEMORY_CHARS: usize = 600;
+/// Marker on a memory cut for a lite prompt.
+pub const LITE_CUT: &str = " [cut]";
+
+/// Whether [`LITE_ENV`] is set to `1`.
+pub fn ask_lite() -> bool {
+    std::env::var(LITE_ENV).map(|v| v.trim() == "1").unwrap_or(false)
+}
 /// Environment variable that replaces [`CHAT_MAX_TOKENS`] for this process.
 pub const CHAT_MAX_TOKENS_ENV: &str = "KANNAKA_CHAT_MAX_TOKENS";
 /// Bounds for [`CHAT_MAX_TOKENS_ENV`].
@@ -1354,6 +1371,9 @@ pub struct AskOptions<'a> {
     /// The short-term journal section to carry in the system prompt
     /// (`crate::ask_journal`). Only `swarm serve` sets this.
     pub journal: Option<&'a str>,
+    /// Cut each surfaced memory to this many characters in the prompt only
+    /// (lite mode). `None` = whole.
+    pub memory_chars: Option<usize>,
 }
 
 impl<'a> Default for AskOptions<'a> {
@@ -1366,6 +1386,7 @@ impl<'a> Default for AskOptions<'a> {
             max_tokens: Some(chat_max_tokens()),
             arm: PromptArm::Baseline,
             journal: None,
+            memory_chars: None,
         }
     }
 }
@@ -1407,7 +1428,15 @@ pub fn ask_with_opts(
         }
     };
     lap("recall", &mut t);
-    let system = system_prompt_with_journal(sys, &cfg.agent, &surfaced, opts.arm, opts.journal);
+    let trimmed: Vec<RecallResult>;
+    let shown: &[RecallResult] = match opts.memory_chars {
+        Some(cap) => {
+            trimmed = surfaced.iter().cloned().map(|r| cut_memory(r, cap)).collect();
+            &trimmed
+        }
+        None => &surfaced,
+    };
+    let system = system_prompt_with_journal(sys, &cfg.agent, shown, opts.arm, opts.journal);
     lap("system_prompt(state)", &mut t);
 
     // Load or seed history.
@@ -1547,7 +1576,37 @@ pub fn ask_remote_with_journal(
     arm: PromptArm,
     journal: Option<&str>,
 ) -> Result<TurnResult, AgentError> {
-    ask_with_opts(sys, cfg, prompt, remote_ask_options(mode, recall_query, arm, journal))
+    let opts = remote_ask_options(mode, recall_query, arm, journal);
+    let opts = if ask_lite() { lite_options(opts) } else { opts };
+    ask_with_opts(sys, cfg, prompt, opts)
+}
+
+/// Shrink remote ask options to the lite prompt: fewer memories, each cut,
+/// and the chat answer cap. `no_recall` stays without recall.
+fn lite_options(opts: AskOptions<'_>) -> AskOptions<'_> {
+    let recall = match opts.recall {
+        RecallMode::None => RecallMode::None,
+        RecallMode::Full { .. } => RecallMode::Full { top_k: LITE_TOP_K },
+        RecallMode::Attention { beam_size, .. } => {
+            RecallMode::Attention { beam_size, top_k: LITE_TOP_K }
+        }
+    };
+    AskOptions {
+        recall,
+        memory_chars: Some(LITE_MEMORY_CHARS),
+        max_tokens: Some(CHAT_MAX_TOKENS),
+        ..opts
+    }
+}
+
+/// `r` with its content cut to `cap` characters plus [`LITE_CUT`].
+fn cut_memory(mut r: RecallResult, cap: usize) -> RecallResult {
+    if r.content.chars().count() > cap {
+        let mut c: String = r.content.chars().take(cap).collect();
+        c.push_str(LITE_CUT);
+        r.content = c;
+    }
+    r
 }
 
 /// The options behind [`ask_remote_with_journal`], split out so a test can
@@ -2590,5 +2649,18 @@ mod llm_timeout_tests {
         let p = OpenAIClient::new("http://x".into(), "k".into(), "m".into());
         assert_eq!(p.timeout, Duration::from_secs(300));
         assert_eq!(p.with_timeout_secs(120).timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn lite_options_cut_recall_and_answer() {
+        let o = lite_options(remote_ask_options(RemoteAskMode::FullRecall, None, PromptArm::Baseline, Some("j")));
+        assert!(matches!(o.recall, RecallMode::Full { top_k } if top_k == LITE_TOP_K));
+        assert_eq!(o.memory_chars, Some(LITE_MEMORY_CHARS));
+        assert_eq!(o.max_tokens, Some(CHAT_MAX_TOKENS));
+        assert_eq!(o.journal, Some("j"));
+        let a = lite_options(remote_ask_options(RemoteAskMode::Attention, None, PromptArm::Baseline, None));
+        assert!(matches!(a.recall, RecallMode::Attention { top_k, .. } if top_k == LITE_TOP_K));
+        let n = lite_options(remote_ask_options(RemoteAskMode::NoRecall, None, PromptArm::Baseline, None));
+        assert!(matches!(n.recall, RecallMode::None));
     }
 }
