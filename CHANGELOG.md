@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.18] — 2026-12-23
+
+### What leaves the node in an answer to someone else (#1241, which contains #1232)
+
+`KANNAKA.recall.<agent>`, `KANNAKA.neighbors.<agent>` and the sealed link are answered only from memories that may leave. Private messages, retracted memories and rows a dream made are taken out before the search, so they use no place in the reply and a caller is not told that anything was held back. None of them can anchor a neighbours request. A local recall is unchanged.
+
+**Not covered: `ask`.** A question from another agent is still answered with everything in the prompt, private messages included. This release does not change that.
+
 ## [0.17.17] — 2026-12-19
 
 There is no 0.17.16 release. That number belongs to a held bundle of bus privacy changes (#1228 to #1234) that is not released yet, and this release does not contain them.
