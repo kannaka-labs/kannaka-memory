@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "kannaka-memory"
-version = "0.17.18"
+version = "0.17.19"
 dependencies = [
  "base64 0.22.1",
  "bech32",
