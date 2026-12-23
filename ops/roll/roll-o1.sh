@@ -17,7 +17,7 @@ case "$(uname -m)" in
   aarch64|arm64) ASSET="kannaka-linux-aarch64" ;;
   *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;;
 esac
-UNITS="kannaka-memory kannaka-swarm-serve kannaka-swarm-worker kannaka-inbox kannaka-attention kannaka-beacon"
+UNITS="kannaka-memory kannaka-swarm-serve kannaka-swarm-worker kannaka-inbox kannaka-attention kannaka-beacon kannaka-recall-reader"
 PATHS="$HOME/.local/bin/kannaka /usr/local/bin/kannaka $HOME/kannaka-memory/target/release/kannaka"
 
 echo "== $(hostname) $(uname -m) -> $VER"
@@ -42,7 +42,7 @@ WANT="$(awk '{print $1}' "$TMP/k.sha")"; GOT="$(sha256sum "$TMP/k" | awk '{print
 echo "-- sha256 ok $(echo "$GOT" | cut -c1-16)"
 chmod +x "$TMP/k"
 
-# 2. Stop only our six, one at a time.
+# 2. Stop only our own, one at a time.
 for u in $UNITS; do
   systemctl is-active --quiet "$u" && { sudo -n systemctl stop "$u" && echo "   stopped $u"; } || echo "   (not active) $u"
 done
@@ -84,7 +84,13 @@ for u in $UNITS; do
   case "$exe" in
     *.previous|*.bak) echo "   !! STILL ON THE OLD BINARY: $u -> $exe"; FAIL=1 ;;
     "") printf '   %-24s %-8s (no main pid to verify)\n' "$u" "$(systemctl is-active "$u")" ;;
-    *) printf '   %-24s %-8s %s\n' "$u" "$(systemctl is-active "$u")" "$exe" ;;
+    *) case " $PATHS " in
+         *" $exe "*) printf '   %-24s %-8s %s\n' "$u" "$(systemctl is-active "$u")" "$exe" ;;
+         # Running, but from a file this script did not replace. On the v0.17.18
+         # roll that was a separate build, and it went on giving out what the
+         # release had stopped giving out while this script said "ok".
+         *) echo "   !! NOT ROLLED: $u runs $exe"; FAIL=1 ;;
+       esac ;;
   esac
 done
 [ "$FAIL" -eq 0 ] && echo "== ok $(hostname) on $VER" || { echo "== FAILED $(hostname)"; exit 1; }
