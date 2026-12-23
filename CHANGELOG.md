@@ -2,12 +2,11 @@
 
 ## [0.17.18] — 2026-12-23
 
-### Fixed
+### What leaves the node in an answer to someone else (#1241, which contains #1232)
 
-- **Answers to other agents are built only from memories that may leave (#1241).** A private message or a
-  retracted memory now goes out in a recall or neighbours reply as id and strength only, and cannot be used
-  as the anchor of a neighbours query; an anchor that is private gets the same answer as one that does not
-  exist. `ask` answers for other agents are written from the same filtered set.
+`KANNAKA.recall.<agent>`, `KANNAKA.neighbors.<agent>` and the sealed link are answered only from memories that may leave. Private messages, retracted memories and rows a dream made are taken out before the search, so they use no place in the reply and a caller is not told that anything was held back. None of them can anchor a neighbours request. A local recall is unchanged.
+
+**Not covered: `ask`.** A question from another agent is still answered with everything in the prompt, private messages included. This release does not change that.
 
 ## [0.17.17] — 2026-12-19
 
