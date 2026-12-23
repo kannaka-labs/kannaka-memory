@@ -2625,6 +2625,19 @@ mod tests {
         );
         assert!(arm.contains("sys.dream()"), "deep must still be reachable");
     }
+
+    #[test]
+    fn lite_options_cut_recall_and_answer() {
+        let o = lite_options(remote_ask_options(RemoteAskMode::FullRecall, None, PromptArm::Baseline, Some("j")));
+        assert!(matches!(o.recall, RecallMode::Full { top_k } if top_k == LITE_TOP_K));
+        assert_eq!(o.memory_chars, Some(LITE_MEMORY_CHARS));
+        assert_eq!(o.max_tokens, Some(CHAT_MAX_TOKENS));
+        assert_eq!(o.journal, Some("j"));
+        let a = lite_options(remote_ask_options(RemoteAskMode::Attention, None, PromptArm::Baseline, None));
+        assert!(matches!(a.recall, RecallMode::Attention { top_k, .. } if top_k == LITE_TOP_K));
+        let n = lite_options(remote_ask_options(RemoteAskMode::NoRecall, None, PromptArm::Baseline, None));
+        assert!(matches!(n.recall, RecallMode::None));
+    }
 }
 
 #[cfg(test)]
@@ -2649,18 +2662,5 @@ mod llm_timeout_tests {
         let p = OpenAIClient::new("http://x".into(), "k".into(), "m".into());
         assert_eq!(p.timeout, Duration::from_secs(300));
         assert_eq!(p.with_timeout_secs(120).timeout, Duration::from_secs(120));
-    }
-
-    #[test]
-    fn lite_options_cut_recall_and_answer() {
-        let o = lite_options(remote_ask_options(RemoteAskMode::FullRecall, None, PromptArm::Baseline, Some("j")));
-        assert!(matches!(o.recall, RecallMode::Full { top_k } if top_k == LITE_TOP_K));
-        assert_eq!(o.memory_chars, Some(LITE_MEMORY_CHARS));
-        assert_eq!(o.max_tokens, Some(CHAT_MAX_TOKENS));
-        assert_eq!(o.journal, Some("j"));
-        let a = lite_options(remote_ask_options(RemoteAskMode::Attention, None, PromptArm::Baseline, None));
-        assert!(matches!(a.recall, RecallMode::Attention { top_k, .. } if top_k == LITE_TOP_K));
-        let n = lite_options(remote_ask_options(RemoteAskMode::NoRecall, None, PromptArm::Baseline, None));
-        assert!(matches!(n.recall, RecallMode::None));
     }
 }
