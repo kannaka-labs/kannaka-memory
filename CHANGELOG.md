@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.17.18] — 2026-12-23
+
+### Fixed
+
+- **Answers to other agents are built only from memories that may leave (#1241).** A private message or a
+  retracted memory now goes out in a recall or neighbours reply as id and strength only, and cannot be used
+  as the anchor of a neighbours query; an anchor that is private gets the same answer as one that does not
+  exist. `ask` answers for other agents are written from the same filtered set.
+
 ## [0.17.17] — 2026-12-19
 
 There is no 0.17.16 release. That number belongs to a held bundle of bus privacy changes (#1228 to #1234) that is not released yet, and this release does not contain them.
