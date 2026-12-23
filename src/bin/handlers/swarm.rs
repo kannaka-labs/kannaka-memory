@@ -1233,8 +1233,7 @@ fn _handle_serve_msg(
     // Self-throttle on broadcast: only reply if local recall has resonance ≥ threshold.
     if is_broadcast {
         let probe = recall_q.unwrap_or(text);
-        let res = sys.recall(probe, 1).unwrap_or_default();
-        let top = res.first().map(|r| r.strength).unwrap_or(0.0);
+        let top = kannaka_memory::bus_rows::resonance_for_asker(sys, probe);
         if top < threshold {
             eprintln!("[swarm serve] broadcast from {from}: top resonance {top:.3} < threshold {threshold:.2} — staying quiet");
             kannaka_memory::serve_guard::set_serving_hops(None);
@@ -2998,7 +2997,7 @@ fn _process_work_msg(
             } else {
                 // Baseline prompt regardless of KANNAKA_SERVE_PROMPT_ARM; the arm is
                 // a serve-path switch (see `PromptArm`).
-                match kannaka_memory::agent::ask_notools_ex(sys, cfg, text, None) {
+                match kannaka_memory::agent::ask_task(sys, cfg, text) {
                     Ok(r) => {
                         serde_json::json!({"from": cfg.agent.id, "task_id": task_id, "text": r.text})
                     }

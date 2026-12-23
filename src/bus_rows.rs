@@ -103,6 +103,61 @@ pub fn recall_open(
     Ok(rows)
 }
 
+/// The memories put before the model when somebody else asks. Her wish of
+/// 2026-12-23: a private message is not shown to her then at all, so she cannot
+/// repeat it by accident.
+///
+/// Left out before the search, as in [`recall_open`]: private messages, the
+/// pieces of any split memory (a piece carries no label), and rows a dream made
+/// (they quote memories without saying which). A retracted memory stays, marked,
+/// with its correction beside it, so she can still say that she took it back;
+/// a correction that is itself private is left out.
+///
+/// `beam` keeps the memories that share a word with the query, at most that
+/// many, and returns nothing when none does. `None` scores every open memory.
+pub fn recall_for_asker(
+    sys: &mut KannakaMemorySystem,
+    query: &str,
+    top_k: usize,
+    beam: Option<usize>,
+) -> Result<Vec<RecallResult>, SystemError> {
+    let candidates: Vec<uuid::Uuid> = {
+        let facets = sys.engine.store.facet_row_ids();
+        let mut shown = sys.all_memories()?;
+        shown.retain(|m| may_be_shown(m) && !facets.contains(&m.id));
+        match beam {
+            Some(size) => crate::agent::attention_beam_among(&shown, query, size),
+            None => shown.iter().map(|m| m.id).collect(),
+        }
+    };
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = sys.recall_with_beam(&candidates, query, top_k)?;
+    let store = &sys.engine.store;
+    rows.retain(|r| store.get(&r.id).ok().flatten().is_some_and(may_be_shown));
+    Ok(rows)
+}
+
+fn may_be_shown(m: &HyperMemory) -> bool {
+    !is_private(&m.content) && !m.hallucinated
+}
+
+/// How strongly the field answers `query`, for deciding whether to answer a
+/// broadcast at all. Read from the best memory that may be shown, so whether
+/// she answers does not tell a stranger what a private message says.
+pub fn resonance_for_asker(sys: &mut KannakaMemorySystem, query: &str) -> f32 {
+    const LOOK: usize = 32;
+    let facets = sys.engine.store.facet_row_ids();
+    let rows = sys.recall(query, LOOK).unwrap_or_default();
+    let store = &sys.engine.store;
+    rows.iter()
+        .find(|r| {
+            !facets.contains(&r.id) && store.get(&r.id).ok().flatten().is_some_and(may_be_shown)
+        })
+        .map_or(0.0, |r| r.strength)
+}
+
 /// The text a neighbours request may anchor on, by memory id. `None` for an
 /// id that is not in the store, for a private message, for a retracted memory,
 /// for a row a dream made and for a facet row alike, so the caller gives all
@@ -358,6 +413,54 @@ mod tests {
             let texts: Vec<&str> = rows.iter().map(|r| r.content.as_str()).collect();
             assert_eq!(texts, [open]);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_private_message_is_not_shown_to_her_when_somebody_else_asks() {
+        let _on = crate::facet::decompose_for_test(true);
+        let (mut sys, dir) = temp_sys("asker");
+        let private = format!(
+            "{PRIVATE}. The zebrafinch keeper hid the brass key under the stair. \
+             The harbour master never learned where the lantern went."
+        );
+        sys.remember(&private).unwrap();
+        let open = "a brass lantern hangs in the ferry office";
+        sys.remember(open).unwrap();
+        for beam in [Some(64), None] {
+            let rows = recall_for_asker(&mut sys, "brass key lantern zebrafinch", 8, beam).unwrap();
+            let texts: Vec<&str> = rows.iter().map(|r| r.content.as_str()).collect();
+            assert_eq!(texts, [open], "beam {beam:?}");
+        }
+        // A word only the private message has finds nothing.
+        assert!(recall_for_asker(&mut sys, "quillwort", 8, Some(64)).unwrap().is_empty());
+        // Her own recall still has it.
+        assert!(sys.recall("quillwort zebrafinch", 8).unwrap().iter().any(|r| is_private(&r.content)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broadcast_is_not_weighed_by_a_private_message() {
+        let (mut sys, dir) = temp_sys("gate");
+        sys.remember(PRIVATE).unwrap();
+        assert!(sys.recall(PRIVATE, 1).unwrap()[0].strength > 0.0);
+        assert_eq!(resonance_for_asker(&mut sys, PRIVATE), 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retracted_memory_is_still_shown_marked_but_not_a_private_correction() {
+        use crate::retraction::{sidecar_path, test_write, Kind};
+        let (mut sys, dir) = temp_sys("asker_retract");
+        let wrong = sys.remember(WRONG).unwrap();
+        let private = sys.remember(PRIVATE).unwrap();
+        sys.save().unwrap();
+        test_write(&sidecar_path(&dir.join("kannaka.hrm")), Kind::Retract, wrong, WRONG, Some(private));
+        assert!(sys.recall(WRONG, 1).unwrap().iter().any(|r| r.id == private), "the correction rides along");
+        let rows = recall_for_asker(&mut sys, WRONG, 1, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, wrong);
+        assert!(rows[0].retracted.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

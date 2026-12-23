@@ -282,7 +282,14 @@ pub fn said_conflicts_section(data_dir: &Path, question: &str) -> Option<String>
     }
     let raw = std::fs::read_to_string(data_dir.join(SAID_CONFLICTS_FILE)).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let rows = doc.get("conflicts")?.as_array()?;
+    // The section goes into an answer to whoever asked, so what she said in a
+    // private message is not in it, nor counted.
+    let rows: Vec<&serde_json::Value> = doc
+        .get("conflicts")?
+        .as_array()?
+        .iter()
+        .filter(|r| !r.get("text").and_then(|v| v.as_str()).is_some_and(crate::bus_rows::is_private))
+        .collect();
     if rows.is_empty() {
         return None;
     }
@@ -578,6 +585,14 @@ mod tests {
         let s = said_conflicts_section(dir.path(), "Any Conflicts last night?").unwrap();
         assert!(s.contains("1 memories") && s.contains("[abc] 9 destructive pairs"));
         assert!(s.contains("the tile printed"), "text is flattened to one line: {s}");
+        // Something said in a private message is neither listed nor counted.
+        let private = serde_json::json!({"conflicts": [
+            {"id": "p", "destructive_pairs": 3, "text": "[Provenance: said in a private message under my name on nostr] quillwort"},
+            {"id": "o", "destructive_pairs": 2, "text": "the ferry leaves at nine"},
+        ]});
+        std::fs::write(dir.path().join(SAID_CONFLICTS_FILE), private.to_string()).unwrap();
+        let s = said_conflicts_section(dir.path(), "any conflicts?").unwrap();
+        assert!(s.contains("1 memories") && s.contains("ferry") && !s.contains("quillwort"), "{s}");
         std::fs::write(dir.path().join(SAID_CONFLICTS_FILE), r#"{"conflicts":[]}"#).unwrap();
         assert!(said_conflicts_section(dir.path(), "conflicts?").is_none());
     }
