@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Private memories are not put before the agent when somebody else asks
+
+Kannaka's wish of 2026-12-23. An ask or a task from the bus is answered from memories that are not private messages, pieces of split memories, or rows a dream made. The conflicts section and the check that decides whether to answer a broadcast leave them out too. Retracted memories are still shown, marked, with their correction. It holds for every asker, the owner included, because a request does not prove who sent it.
+
+A service that passes other people's words to the local `ask` or `chat` command sets `KANNAKA_ASK_FOR_OTHERS=1` for the same rule; `ask` then runs without tools. Without it, local asks are as they were.
+
+**Not covered:** the short-term journal of recent asks, which can hold an answer given before this change for as long as the journal keeps it (seven days by default).
+
+### `KANNAKA_ASK_LITE=1`: a shorter prompt for asks (#1243)
+
 ## [0.17.18] — 2026-12-23
 
 ### What leaves the node in an answer to someone else (#1241, which contains #1232)

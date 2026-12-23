@@ -36,6 +36,16 @@ pub const LITE_MEMORY_CHARS: usize = 600;
 /// Marker on a memory cut for a lite prompt.
 pub const LITE_CUT: &str = " [cut]";
 
+/// `KANNAKA_ASK_FOR_OTHERS=1`: set by a service that passes on what other people
+/// say through the local `ask` or `chat` command. She is then not shown private
+/// memories, as on the bus, and `ask` runs without tools (one of them recalls).
+pub const FOR_OTHERS_ENV: &str = "KANNAKA_ASK_FOR_OTHERS";
+
+/// Whether [`FOR_OTHERS_ENV`] is set to `1`.
+pub fn ask_for_others() -> bool {
+    std::env::var(FOR_OTHERS_ENV).map(|v| v.trim() == "1").unwrap_or(false)
+}
+
 /// Whether [`LITE_ENV`] is set to `1`.
 pub fn ask_lite() -> bool {
     std::env::var(LITE_ENV).map(|v| v.trim() == "1").unwrap_or(false)
@@ -1374,6 +1384,9 @@ pub struct AskOptions<'a> {
     /// Cut each surfaced memory to this many characters in the prompt only
     /// (lite mode). `None` = whole.
     pub memory_chars: Option<usize>,
+    /// Somebody else is asking: private memories are not put in the prompt
+    /// (`crate::bus_rows::recall_for_asker`) and there is no tool loop.
+    pub for_others: bool,
 }
 
 impl<'a> Default for AskOptions<'a> {
@@ -1387,6 +1400,7 @@ impl<'a> Default for AskOptions<'a> {
             arm: PromptArm::Baseline,
             journal: None,
             memory_chars: None,
+            for_others: ask_for_others(),
         }
     }
 }
@@ -1416,6 +1430,12 @@ pub fn ask_with_opts(
     let query = opts.recall_query.unwrap_or(prompt);
     let surfaced = match opts.recall {
         RecallMode::None => Vec::new(),
+        RecallMode::Full { top_k } if opts.for_others => {
+            crate::bus_rows::recall_for_asker(sys, query, top_k, None).unwrap_or_default()
+        }
+        RecallMode::Attention { beam_size, top_k } if opts.for_others => {
+            crate::bus_rows::recall_for_asker(sys, query, top_k, Some(beam_size)).unwrap_or_default()
+        }
         RecallMode::Full { top_k } => sys.recall(query, top_k).unwrap_or_default(),
         RecallMode::Attention { beam_size, top_k } => {
             let beam = attention_beam_for_prompt(sys, query, beam_size);
@@ -1447,7 +1467,7 @@ pub fn ask_with_opts(
     history.push(Message::user_text(prompt));
 
     // Run the LLM turn — tool loop or single round-trip.
-    let mut result = if opts.tools {
+    let mut result = if opts.tools && !opts.for_others {
         run_tool_loop(sys, &client, &system, &mut history)?
     } else {
         let response = match opts.max_tokens {
@@ -1618,11 +1638,14 @@ fn remote_ask_options<'a>(
     journal: Option<&'a str>,
 ) -> AskOptions<'a> {
     match mode {
-        RemoteAskMode::Attention => AskOptions { arm, journal, ..AskOptions::default() },
+        RemoteAskMode::Attention => {
+            AskOptions { arm, journal, for_others: true, ..AskOptions::default() }
+        }
         RemoteAskMode::NoRecall => AskOptions {
             recall: RecallMode::None,
             arm,
             journal,
+            for_others: true,
             ..AskOptions::default()
         },
         RemoteAskMode::FullRecall => AskOptions {
@@ -1631,9 +1654,20 @@ fn remote_ask_options<'a>(
             max_tokens: None,
             arm,
             journal,
+            for_others: true,
             ..AskOptions::default()
         },
     }
+}
+
+/// A task from the bus (`swarm worker`): [`ask_notools`] for somebody else.
+pub fn ask_task(
+    sys: &mut KannakaMemorySystem,
+    cfg: &KannakaConfig,
+    prompt: &str,
+) -> Result<TurnResult, AgentError> {
+    let opts = remote_ask_options(RemoteAskMode::FullRecall, None, PromptArm::Baseline, None);
+    ask_with_opts(sys, cfg, prompt, opts)
 }
 
 /// One-shot ask: surface memories from `prompt` (full medium scan), run the
@@ -1957,11 +1991,16 @@ fn chat_turn_inner<F: FnMut(&str)>(
     // message. Resonance runs against an attention beam (token-overlap
     // prefilter) so the per-turn recall cost is sub-second on a mature HRM
     // instead of the 60-90s full-medium scan the old path triggered.
-    let beam = attention_beam_for_prompt(sys, user_message, DEFAULT_ATTENTION_BEAM);
-    let surfaced = if beam.is_empty() {
-        Vec::new()
+    let surfaced = if ask_for_others() {
+        crate::bus_rows::recall_for_asker(sys, user_message, DEFAULT_TOP_K, Some(DEFAULT_ATTENTION_BEAM))
+            .unwrap_or_default()
     } else {
-        sys.recall_with_beam(&beam, user_message, DEFAULT_TOP_K).unwrap_or_default()
+        let beam = attention_beam_for_prompt(sys, user_message, DEFAULT_ATTENTION_BEAM);
+        if beam.is_empty() {
+            Vec::new()
+        } else {
+            sys.recall_with_beam(&beam, user_message, DEFAULT_TOP_K).unwrap_or_default()
+        }
     };
     let content = if surfaced.is_empty() {
         user_message.to_string()
@@ -2624,6 +2663,16 @@ mod tests {
             "the dream tool must route lite to dream_lite, not report it and run deep (#669)"
         );
         assert!(arm.contains("sys.dream()"), "deep must still be reachable");
+    }
+
+    #[test]
+    fn every_ask_from_the_bus_is_for_somebody_else() {
+        for mode in [RemoteAskMode::Attention, RemoteAskMode::NoRecall, RemoteAskMode::FullRecall] {
+            let o = remote_ask_options(mode, None, PromptArm::Baseline, None);
+            assert!(o.for_others, "{mode:?}");
+            assert!(lite_options(o).for_others, "{mode:?} lite");
+        }
+        assert!(!AskOptions::default().for_others, "her own asks are as they were");
     }
 
     #[test]
