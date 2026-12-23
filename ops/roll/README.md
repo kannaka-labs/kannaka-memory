@@ -16,7 +16,7 @@ theirs to a session scratchpad and v0.16.6 had to reconstruct one from the notes
   mid-show, and O1 has a third binary at `~/kannaka-memory/target/release/kannaka`
   that five units execute directly. Refuses while a show is on air, replaces all
   three by move-aside with `restorecon`, fast-forwards the checkout so tree and
-  binary agree, and restarts only its six units. Never `cargo build` on O1: it is
+  binary agree, and restarts only its own units. Never `cargo build` on O1: it is
   one core, and anything built there lands under those five units at their next
   restart.
 
