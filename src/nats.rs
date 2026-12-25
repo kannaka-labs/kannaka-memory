@@ -3669,28 +3669,30 @@ impl SwarmTransport {
     /// sender's authoritative counts even when the sender isn't running a
     /// `swarm join` daemon — without these, agents that only `remember` from
     /// the CLI always showed up with cl:0 in the per-agent dropdown.
+    ///
+    /// `level` decides what of the memory leaves the node: see
+    /// [`crate::memory_new`]. At `ids` only its id and the counts do, and `sig`
+    /// is not sent; at `off` nothing is published and this returns `Ok`.
     pub fn publish_memory_new_with_counts(
         &self,
+        level: crate::memory_new::MemoryNewLevel,
         memory: &crate::memory::HyperMemory,
         agent_id: &str,
         memory_count: usize,
         cluster_count: usize,
         sig: Option<&crate::provenance::ProvenanceSig>,
     ) -> Result<(), NatsError> {
-        let mut payload = serde_json::json!({
-            "agent_id": agent_id,
-            "memory": memory,
-            "memory_count": memory_count,
-            "cluster_count": cluster_count,
-        });
+        let Some(mut payload) = crate::memory_new::memory_new_payload(
+            level,
+            memory,
+            agent_id,
+            memory_count,
+            cluster_count,
+            sig,
+        ) else {
+            return Ok(());
+        };
         add_envelope(&mut payload);
-        // inc-1b: attach the optional provenance signature so peers running the
-        // corroboration gate can verify + accrue. Additive + harmless when off.
-        if let Some(s) = sig {
-            if let (Some(obj), Ok(v)) = (payload.as_object_mut(), serde_json::to_value(s)) {
-                obj.insert("provenance_sig".to_string(), v);
-            }
-        }
         let bytes = serde_json::to_vec(&payload)
             .map_err(|e| NatsError::Serialize(e.to_string()))?;
         // #562: the README documents this as THE memory-sync path, so an
@@ -3701,12 +3703,22 @@ impl SwarmTransport {
     /// Backward-compat shim — same as publish_memory_new_with_counts but
     /// without the memory/cluster counts. Kept so older call sites keep
     /// compiling; new call sites should prefer the _with_counts variant.
+    ///
+    /// It has no level to go by, so it sends at the crate default
+    /// ([`crate::memory_new::MemoryNewLevel::DEFAULT`]).
     pub fn publish_memory_new(
         &self,
         memory: &crate::memory::HyperMemory,
         agent_id: &str,
     ) -> Result<(), NatsError> {
-        self.publish_memory_new_with_counts(memory, agent_id, 0, 0, None)
+        self.publish_memory_new_with_counts(
+            crate::memory_new::MemoryNewLevel::DEFAULT,
+            memory,
+            agent_id,
+            0,
+            0,
+            None,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -5606,6 +5618,96 @@ mod tests {
         persist_stream_create_refusal(&path, key, 3_000);
         assert_eq!(publish_refused_on_disk(&path, key, "KANNAKA.dreams", 3_000, ttl), Some(2_000), "and a stream-create write keeps both");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On the wire: at `ids` the bytes a broker receives on `KANNAKA.memory.new`
+    /// hold the memory's id and nothing of the memory; at `off` no PUB is sent;
+    /// at `content` the memory goes as it did before.
+    #[test]
+    fn memory_new_at_ids_puts_no_text_on_the_wire() {
+        use crate::memory_new::MemoryNewLevel;
+        let _guard = REFUSALS_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        // A broker that accepts everything and keeps each memory.new payload.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let pubs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&pubs);
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let _ = sock.write_all(b"INFO {\"server_id\":\"fake\",\"proto\":1,\"max_payload\":1048576,\"auth_required\":true}\r\n");
+            let _ = sock.flush();
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line.starts_with("PUB ") {
+                    let subject = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let n: usize = line.split_whitespace().last().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let mut payload = vec![0u8; n + 2];
+                    let _ = reader.read_exact(&mut payload);
+                    payload.truncate(n);
+                    if subject == "KANNAKA.memory.new" {
+                        seen.lock().unwrap().push(payload);
+                    }
+                } else if line.starts_with("PING") {
+                    let _ = sock.write_all(b"PONG\r\n");
+                    let _ = sock.flush();
+                }
+            }
+        });
+        let url = format!("nats://{addr}");
+        let t = SwarmTransport::connect_with_creds(&url, Some(("writer".to_string(), "pw".to_string()))).expect("handshake");
+
+        const TEXT: &str = "zq-kept-only-for-me the tide was at my collarbone";
+        let mut mem = crate::memory::HyperMemory::new(vec![0.25, -0.5, 0.75], TEXT.to_string());
+        mem.parents = vec!["parent-zq-1".to_string()];
+        let seed = [7u8; 32];
+        let sig = crate::sign_mem(
+            &seed,
+            crate::SIGN_AGENT_ID,
+            mem.id,
+            &[1u8; 16],
+            1_000,
+            &mem.content,
+            crate::SUBJECT_MEMORY_NEW,
+            crate::provenance::amp_to_q16(mem.amplitude),
+            crate::PROV_TIER,
+        );
+        let sent = |i: usize| String::from_utf8(pubs.lock().unwrap()[i].clone()).expect("utf8 json");
+        let count = || pubs.lock().unwrap().len();
+
+        t.publish_memory_new_with_counts(MemoryNewLevel::Off, &mem, "kannaka-prime", 41, 7, Some(&sig)).expect("off is not an error");
+        t.publish_memory_new_with_counts(MemoryNewLevel::Ids, &mem, "kannaka-prime", 41, 7, Some(&sig)).expect("ids is published");
+        assert_eq!(count(), 1, "off sent nothing; ids sent one");
+        let ids = sent(0);
+        assert!(ids.contains(&mem.id.to_string()), "the id is announced: {ids}");
+        for part in ["zq-kept-only-for-me", "collarbone", "parent-zq-1", "\"memory\"", "\"content\"", "\"vector\"", "\"provenance_sig\""] {
+            assert!(!ids.contains(part), "{part} is on the wire at ids: {ids}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&ids).unwrap();
+        assert_eq!(v["agent_id"], serde_json::json!("kannaka-prime"));
+        assert_eq!(v["memory_count"], serde_json::json!(41));
+        assert_eq!(v["cluster_count"], serde_json::json!(7));
+        assert_eq!(v["schema_version"], serde_json::json!("1.0"), "the envelope is still stamped");
+
+        t.publish_memory_new_with_counts(MemoryNewLevel::Content, &mem, "kannaka-prime", 41, 7, Some(&sig)).expect("content is published");
+        assert_eq!(count(), 2);
+        let full: serde_json::Value = serde_json::from_str(&sent(1)).unwrap();
+        assert_eq!(full["memory"]["content"], serde_json::json!(TEXT));
+        assert!(full.get("provenance_sig").is_some());
+
+        // The shim has no level of its own: it sends at the crate default.
+        t.publish_memory_new(&mem, "kannaka-prime").expect("the shim publishes or not, by the default");
+        let after_shim = count();
+        match MemoryNewLevel::DEFAULT {
+            MemoryNewLevel::Off => assert_eq!(after_shim, 2),
+            MemoryNewLevel::Ids => assert!(!sent(2).contains("collarbone")),
+            MemoryNewLevel::Content => assert!(sent(2).contains("collarbone")),
+        }
     }
 
     /// #1106, on the wire: `kannaka remember` under a user that may not publish

@@ -19,6 +19,7 @@ pub mod remember_events;
 pub mod digest;
 /// #1157: `MemoryForget` from every delete path — origins, reasons, outcome.
 pub mod forget_events;
+pub mod memory_new;
 /// #1158: read-only count of the store by what each row records about its origin.
 pub mod attribution;
 /// Opt-in `KANNAKA_ASK_LOG`: one JSON line per answered ask, context + answer.
