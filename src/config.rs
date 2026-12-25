@@ -5125,7 +5125,7 @@ pub fn offer_tui_launch() {
 }
 
 #[cfg(test)]
-mod config_field_tests {
+pub(crate) mod config_field_tests {
     use super::*;
 
     #[test]
@@ -5323,8 +5323,10 @@ mod config_field_tests {
     // ── #595 agent identity must survive across processes ──────────────
 
     /// `KANNAKA_DATA_DIR` and `KANNAKA_AGENT_ID` are process-global, so these
-    /// serialise and restore prior values.
-    static ID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// serialise and restore prior values. Crate-visible: a test in another
+    /// module that sets `KANNAKA_DATA_DIR` must hold this same lock, or it
+    /// races these tests when the suite runs in parallel.
+    pub(crate) static ID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct IdEnvGuard {
         dir: Option<String>,

@@ -4548,6 +4548,11 @@ mod tests {
 
     #[test]
     fn retention_triage_acceptance() {
+        // KANNAKA_DATA_DIR is process-global: hold the lock the config tests
+        // hold, so neither side reads the other's data dir mid-test.
+        let _env_lock = crate::config::config_field_tests::ID_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let ce = ConsolidationEngine::default();
 
         // Isolated config home for this test.
