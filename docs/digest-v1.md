@@ -37,7 +37,7 @@ order (Python `uuid.UUID(s).bytes`). `count` is a little-endian u64.
 
 | item | definition |
 |---|---|
-| content hash | `sha256(utf8(content))`, the `content_sha256` a remember event carries |
+| content hash | `sha256(utf8(content))`, the `content_sha256` a `content`-level remember event carries (an `ids`-level event carries no hash since 0.17.16) |
 | memory leaf | `sha256(0x00 ‖ id ‖ content_hash)` |
 | id leaf | `sha256(0x03 ‖ id)` |
 | order | leaves sorted by `id` bytes |

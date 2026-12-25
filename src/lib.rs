@@ -11,6 +11,8 @@ pub(crate) mod fs_util;
 pub use fs_util::write_encoder_stamp;
 pub mod bridge;
 pub mod observe;
+/// What an exemplar says on the bus: ids and numbers, never memory text.
+pub mod exemplar_wire;
 pub mod openclaw;
 /// #1057: `MemoryRemember` from the shared write path — levels, origins, sink.
 pub mod remember_events;
@@ -19,12 +21,15 @@ pub mod remember_events;
 pub mod digest;
 /// #1157: `MemoryForget` from every delete path — origins, reasons, outcome.
 pub mod forget_events;
+pub mod memory_new;
 /// #1158: read-only count of the store by what each row records about its origin.
 pub mod attribution;
 /// Opt-in `KANNAKA_ASK_LOG`: one JSON line per answered ask, context + answer.
 pub mod ask_log;
 /// Opt-in `KANNAKA_ASK_JOURNAL`: what `swarm serve` said recently, shown back with each ask.
 pub mod ask_journal;
+/// The one reading between an answer and anyone it is said or shown to: recall blocks and working stay with her.
+pub mod her_words;
 pub mod codebook;
 /// ADR-0049 facet decomposition — pure, deterministic compound→atomic split.
 pub mod facet;

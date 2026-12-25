@@ -12,19 +12,19 @@
 //! | level     | payload                                                        |
 //! |-----------|----------------------------------------------------------------|
 //! | `off`     | nothing is published                                           |
-//! | `ids`     | memory_id, agent_id, importance, modality, via, content_sha256 |
-//! | `content` | everything in `ids`, plus `content`                            |
+//! | `ids`     | memory_id, agent_id, importance, modality, via                 |
+//! | `content` | everything in `ids`, plus `content` and `content_sha256`       |
 //!
 //! Every event also carries the envelope (`event_id`, `schema_version`, `ts`).
 //!
-//! **The default depends on where the write came from.** When the level is
-//! unset, an explicit `kannaka remember` (`via = "cli"`) publishes `content`,
-//! as it always has, so consumers that read the text keep receiving it. Every
-//! other origin publishes `ids`. The reason for the difference: the memory
-//! lane is readable (and forgeable) by `anon` (ADR-0039), and a CLI remember
-//! is an operator deliberately saying something, while a dream or a peer
-//! absorb is not. A configured level applies to EVERY origin, CLI included,
-//! so `off` really is off.
+//! **The default is `ids` for every origin**, an explicit `kannaka remember`
+//! included. Until 0.17.16 an unset level meant `content` for the CLI; a
+//! memory's text now leaves on this lane only when `content` is set by config
+//! or env. A configured level applies to EVERY origin, so `off` really is off.
+//!
+//! **No hash of the text at `ids`.** `content_sha256` lets anyone holding a
+//! guess at the text confirm the guess, so it travels only with the text
+//! itself, at `content`.
 
 /// Write origins carried in the event's `via` field.
 pub const VIA_CLI: &str = "cli";
@@ -88,14 +88,14 @@ impl RememberLevel {
         }
     }
 
-    /// The level used when none is configured: `content` for an explicit
-    /// CLI remember (unchanged from before #1057), `ids` for everything else.
-    pub fn default_for(via: &str) -> Self {
-        if via == VIA_CLI {
-            Self::Content
-        } else {
-            Self::Ids
-        }
+    /// The level used when none is configured, whatever the origin. The one
+    /// place the default lives.
+    pub const DEFAULT: Self = Self::Ids;
+
+    /// The level used when none is configured. The same for every origin
+    /// since 0.17.16; `via` is kept so callers need not change.
+    pub fn default_for(_via: &str) -> Self {
+        Self::DEFAULT
     }
 
     /// A configured level wins for every origin; otherwise the per-origin default.
@@ -117,8 +117,9 @@ impl RememberLevel {
     }
 }
 
-/// Hex SHA-256 of a memory's content, so an `ids`-level event can still be
-/// matched against text a reader already holds.
+/// Hex SHA-256 of a memory's content. Carried by a `content`-level event
+/// beside the text; never by an `ids`-level one, where it would let a reader
+/// confirm a guess at the text.
 pub fn content_sha256(content: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(content.as_bytes())
@@ -144,17 +145,17 @@ pub fn build_remember_event(
     modality: &str,
     via: &str,
 ) -> Option<(String, serde_json::Value)> {
-    let content_field = match level {
+    // Text and its hash travel together or not at all.
+    let (content_field, sha) = match level {
         RememberLevel::Off => return None,
-        RememberLevel::Ids => None,
-        RememberLevel::Content => Some(content),
+        RememberLevel::Ids => (None, None),
+        RememberLevel::Content => (Some(content), Some(content_sha256(content))),
     };
-    let sha = content_sha256(content);
     let event = crate::nats::EventPayload::MemoryRemember {
         agent_id,
         memory_id,
         content: content_field,
-        content_sha256: &sha,
+        content_sha256: sha.as_deref(),
         importance,
         modality,
         via,
@@ -263,13 +264,16 @@ mod tests {
         assert!(RememberLevel::parse("everything").is_err());
     }
 
+    /// The only test that names the default. Every origin gets it.
     #[test]
-    fn cli_defaults_to_content_everything_else_to_ids() {
-        assert_eq!(
-            RememberLevel::resolve(None, VIA_CLI),
-            RememberLevel::Content
-        );
+    fn the_default_is_ids() {
+        assert_eq!(RememberLevel::DEFAULT, RememberLevel::Ids);
+    }
+
+    #[test]
+    fn every_origin_the_cli_included_gets_the_default_when_nothing_is_set() {
         for via in [
+            VIA_CLI,
             VIA_AGENT,
             VIA_CHAT,
             VIA_DREAM,
@@ -284,10 +288,15 @@ mod tests {
         ] {
             assert_eq!(
                 RememberLevel::resolve(None, via),
-                RememberLevel::Ids,
+                RememberLevel::DEFAULT,
                 "{via}"
             );
         }
+        // Text leaves only when asked for.
+        assert_eq!(
+            RememberLevel::resolve(Some(RememberLevel::Content), VIA_CLI),
+            RememberLevel::Content
+        );
         // A configured level applies to the CLI too, so `off` means off.
         assert_eq!(
             RememberLevel::resolve(Some(RememberLevel::Off), VIA_CLI),
@@ -309,7 +318,7 @@ mod tests {
 
     #[cfg(feature = "nats")]
     #[test]
-    fn ids_level_has_hash_and_no_content() {
+    fn ids_level_has_no_content_and_no_hash_of_it() {
         let id = uuid::Uuid::new_v4();
         let (subject, p) = build_remember_event(
             RememberLevel::Ids,
@@ -326,7 +335,13 @@ mod tests {
             p.get("content").is_none(),
             "ids must not carry content: {p}"
         );
-        assert_eq!(p["content_sha256"], content_sha256("secret text"));
+        assert!(
+            p.get("content_sha256").is_none(),
+            "ids must not carry a hash of the text: {p}"
+        );
+        let wire = p.to_string();
+        assert!(!wire.contains(&content_sha256("secret text")), "{wire}");
+        assert!(!wire.contains("secret"), "{wire}");
         assert_eq!(p["memory_id"], id.to_string());
         assert_eq!(p["agent_id"], "kannaka-prime");
         assert_eq!(p["via"], "dream");

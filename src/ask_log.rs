@@ -40,7 +40,7 @@
 //! on its own paragraph, and repeats it in the reply's `notice` field. The log
 //! keeps other people's questions, so the operator says in one line what is
 //! kept, for how long and who may read it. The notice is not part of the
-//! answer: `answer_text` and `answer_sha256` stay the model's own words and the
+//! answer: `answer_text` and `answer_sha256` stay what she said and the
 //! row records the notice in `notice`. Without [`ENV`] the notice variable does
 //! nothing, and a failed ask carries no notice. `swarm serve` warns at startup
 //! when the log is on and no notice is set.
@@ -233,10 +233,16 @@ pub struct AskLogEntry {
     pub temperature: Option<f32>,
     /// The `max_tokens` cap the ask path used.
     pub max_tokens: u32,
-    /// The answer, when the model returned one.
+    /// The answer that was said: the model's text read through
+    /// `crate::her_words`, exactly what the reply carried (before any notice).
     pub answer_text: Option<String>,
     /// Hex SHA-256 of `answer_text`.
     pub answer_sha256: Option<String>,
+    /// The model's text as it came, before that reading: recall blocks, memory
+    /// ids and working included. Present for an answered ask, and for one that
+    /// failed because nothing in it was meant for the asker. This is her inner
+    /// working: the field exists for this file alone and must never be served.
+    pub raw_answer: Option<String>,
     /// The ask error, when the model returned none.
     pub error: Option<String>,
     /// Wall time from dispatch to the end of the reply attempt.
@@ -260,6 +266,39 @@ pub fn context_from(surfaced: &[RecallResult]) -> Vec<AskLogContext> {
             text: r.content.clone(),
         })
         .collect()
+}
+
+/// The four answer fields of a row, from an ask's outcome. An answered ask
+/// carries what was said and the text as it came; an ask that failed because
+/// nothing was said still carries the text as it came; any other failure
+/// carries only the error.
+pub struct AnswerFields {
+    pub answer_text: Option<String>,
+    pub answer_sha256: Option<String>,
+    pub raw_answer: Option<String>,
+    pub error: Option<String>,
+}
+
+impl AnswerFields {
+    pub fn from_outcome(outcome: &Result<crate::agent::TurnResult, crate::agent::AgentError>) -> Self {
+        match outcome {
+            Ok(r) => Self {
+                answer_text: Some(r.text.clone()),
+                answer_sha256: Some(content_sha256(&r.text)),
+                raw_answer: Some(r.as_it_came.clone()),
+                error: None,
+            },
+            Err(e) => Self {
+                answer_text: None,
+                answer_sha256: None,
+                raw_answer: match e {
+                    crate::agent::AgentError::NothingSaid(held) => Some(held.0.clone()),
+                    _ => None,
+                },
+                error: Some(format!("{e}")),
+            },
+        }
+    }
 }
 
 /// Unix time in milliseconds, for `ts_ms`.
@@ -291,6 +330,7 @@ mod tests {
             max_tokens: 512,
             answer_text: answer.map(str::to_string),
             answer_sha256: answer.map(content_sha256),
+            raw_answer: answer.map(|a| format!("`recall` — checking\n\n{a}")),
             error: if answer.is_none() {
                 Some("boom".to_string())
             } else {
@@ -360,6 +400,45 @@ kept 90 days"
         assert_eq!(v["notice"], "kept 90 days");
         assert_eq!(v["answer_text"], "an answer");
         assert_eq!(v["answer_sha256"], content_sha256("an answer"));
+    }
+
+    /// The row keeps the answer as it came beside what was said, so the keeper
+    /// and a study still have it. What was said is what the hash is of.
+    #[test]
+    fn raw_answer_is_recorded_beside_the_said_one() {
+        use crate::agent::{AgentError, TurnResult, Withheld};
+        let came = "`recall` — checking\n\n[Memory id=14891d6e-a8a2-4edd-b3c7-db849d3d0f49, strength=1.000] surfaces: *the terms*\n\nYes.";
+        let said = crate::her_words::her_words(came);
+        assert_eq!(said, "Yes.");
+
+        let answered = AnswerFields::from_outcome(&Ok(TurnResult {
+            text: said.clone(),
+            as_it_came: came.to_string(),
+            tool_calls: Vec::new(),
+            new_messages: Vec::new(),
+            context: Vec::new(),
+        }));
+        assert_eq!(answered.answer_text.as_deref(), Some("Yes."));
+        assert_eq!(answered.answer_sha256, Some(content_sha256("Yes.")));
+        assert_eq!(answered.raw_answer.as_deref(), Some(came));
+        assert!(answered.error.is_none());
+
+        // Only recall: nothing was said, and the row still has what came.
+        let only_recall = AnswerFields::from_outcome(&Err(AgentError::NothingSaid(Withheld(came.to_string()))));
+        assert!(only_recall.answer_text.is_none() && only_recall.answer_sha256.is_none());
+        assert_eq!(only_recall.raw_answer.as_deref(), Some(came));
+        let error = only_recall.error.unwrap();
+        assert!(error.starts_with("nothing said") && !error.contains("14891d6e"), "{error}");
+
+        // Any other failure has no answer of either kind.
+        let failed = AnswerFields::from_outcome(&Err(AgentError::MissingApiKey));
+        assert!(failed.raw_answer.is_none() && failed.answer_text.is_none() && failed.error.is_some());
+
+        // And the field is written under its own name.
+        let v = serde_json::to_value(entry("ask.kannaka-test", Some("an answer"))).unwrap();
+        assert_eq!(v["answer_text"], "an answer");
+        assert_eq!(v["raw_answer"], "`recall` — checking\n\nan answer");
+        assert!(serde_json::to_value(entry("cli", None)).unwrap()["raw_answer"].is_null());
     }
 
     #[test]

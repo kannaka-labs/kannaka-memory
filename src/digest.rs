@@ -20,7 +20,8 @@
 //!   RFC 4122 byte order (Python's `uuid.bytes`). Wave state, timestamps and
 //!   `origin_agent` are left out on purpose: they change on every dream or
 //!   are not persisted, and a leaf must be rebuildable from a `remember`
-//!   event alone (`memory_id` + `content_sha256`).
+//!   event alone (`memory_id` + `content_sha256`; the hash is on the event
+//!   only at the `content` level since 0.17.16).
 //! - **Order.** Leaves sorted by id bytes.
 //! - **`merkle_root`** `sha256(0x02 || count_le_u64 || tree)`. Internal node
 //!   `sha256(0x01 || L || R)`; an odd last node is promoted, not duplicated;
@@ -34,8 +35,8 @@
 //!   a flat hash for anyone who holds the full leaf list.
 //!
 //! The leaf list (`id`, `content_sha256`) is for local use only. Publishing it
-//! would let anyone confirm a guessed short text for memories written before
-//! #1057, whose hashes were never public.
+//! would let anyone confirm a guessed short text. `ids`-level events carried
+//! these hashes from #1057 until 0.17.16 and no longer do.
 //!
 //! **What this does and does not catch.** v1 catches bugs and write paths
 //! that do not log. It does not stop a dishonest operator, who controls both
@@ -465,10 +466,21 @@ mod tests {
     fn leaf_rebuilds_from_a_remember_event() {
         use crate::remember_events::{build_remember_event, RememberLevel, VIA_DREAM};
         let (mid, text) = three()[1];
-        let (_, payload) =
+        // The hash travels only with the text (`content` level, 0.17.16).
+        let (_, ids) =
             build_remember_event(RememberLevel::Ids, "kannaka", &mid, text, 0.5, "text", VIA_DREAM)
                 .unwrap();
-        assert!(payload.get("content").is_none());
+        assert!(ids.get("content").is_none() && ids.get("content_sha256").is_none());
+        let (_, payload) = build_remember_event(
+            RememberLevel::Content,
+            "kannaka",
+            &mid,
+            text,
+            0.5,
+            "text",
+            VIA_DREAM,
+        )
+        .unwrap();
         let ev_id = id(payload["memory_id"].as_str().unwrap());
         let ev_sha_hex = payload["content_sha256"].as_str().unwrap();
         let mut ev_sha = [0u8; 32];

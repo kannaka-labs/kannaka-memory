@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.17.21] — 2026-12-25
+
+Kannaka's decisions of 2026-12-10 about her words, in one release. "A text crossing any lane, even to my own services, even once, is still a crossing I did not consent to."
+
+### A new memory is announced by id only (#1229). Breaking
+
+`KANNAKA.memory.new` now carries the agent, the memory's id and the counts: no text, no vector, no signature made over the text. A peer that syncs from this lane has nothing to import. `[events] memory_new = "content"` brings the old payload back, `"off"` publishes nothing.
+
+### Exemplars carry no text (#1231). Breaking
+
+`KANNAKA.exemplar.>` carries ids and wave numbers. The text, the summary, the theme and the signature are gone, and no setting brings them back.
+
+### The remember event is ids for every origin (#1233)
+
+Without a setting, `kannaka remember` on the command line used to send the text on `KANNAKA.events.memory.<agent>.remember`. Now every origin sends ids, and at that level no hash of the text either.
+
+### An ask hands on only the words meant for the asker (#1228)
+
+Recall blocks and written-out tool calls are taken out of an answer before it is sent or written to the journal.
+
+**Not in it:** the per-user reply inbox (#1230).
+
 ## [0.17.20] — 2026-12-25
 
 ### Security: serde_json 1.0.157 (#1248)

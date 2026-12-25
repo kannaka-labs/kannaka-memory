@@ -58,10 +58,10 @@ pub struct KannakaConfig {
 ///
 /// `remember = "off" | "ids" | "content"` sets the payload of
 /// `KANNAKA.events.memory.<agent>.remember`, which every write path publishes
-/// after a successful save. Empty (the default) means the per-origin default:
-/// `content` for an explicit `kannaka remember`, `ids` (id, agent, importance,
-/// modality, via, content_sha256 — no text) for every other origin. A set value
-/// applies to every origin. Env override: `KANNAKA_EVENTS_REMEMBER`.
+/// after a successful save. Empty (the default) means `ids` for every origin,
+/// an explicit `kannaka remember` included: id, agent, importance, modality,
+/// via; no text and no hash of it. `content` adds the text and its sha256. A
+/// set value applies to every origin. Env override: `KANNAKA_EVENTS_REMEMBER`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventsConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -73,6 +73,15 @@ pub struct EventsConfig {
     /// `KANNAKA_EVENTS_FORGET`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub forget: String,
+    /// `memory_new = "off" | "ids" | "content"` for `KANNAKA.memory.new`,
+    /// which `kannaka remember` publishes on a node that publishes to the
+    /// swarm. Empty (the default) means
+    /// [`crate::memory_new::MemoryNewLevel::DEFAULT`]. At `ids` the memory's
+    /// id and the counts leave the node and nothing of the memory does; a
+    /// peer's `--auto-sync` then has nothing to import. Env override:
+    /// `KANNAKA_EVENTS_MEMORY_NEW`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_new: String,
 }
 
 /// Text-encoder selection for the HRM pipeline.
@@ -975,6 +984,7 @@ impl KannakaConfig {
         if let Ok(v) = std::env::var("KANNAKA_NATS_URL") { self.swarm.nats_url = v; }
         if let Ok(v) = std::env::var(crate::remember_events::RememberLevel::ENV) { self.events.remember = v; }
         if let Ok(v) = std::env::var(crate::forget_events::ForgetLevel::ENV) { self.events.forget = v; }
+        if let Ok(v) = std::env::var(crate::memory_new::MemoryNewLevel::ENV) { self.events.memory_new = v; }
         if let Ok(v) = std::env::var("OLLAMA_URL") { self.llm.base_url = v; }
         // Constellation + GhostSignals endpoint overrides (#98). The
         // config module advertises env-var precedence for these and
