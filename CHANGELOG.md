@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.20] — 2026-12-25
+
+### Security: serde_json 1.0.157 (#1248)
+
+`serde_json` goes from 1.0.149 to 1.0.157, for RUSTSEC-2026-0659. Nothing else in the program changes: the other commits touch tests (#1234, #1249) and research notes only.
+
+The held bundle of bus privacy changes (#1228 to #1231, #1233) is still not released, and this release does not contain it.
+
 ## [0.17.19] — 2026-12-23
 
 ### Private memories are not put before the agent when somebody else asks (#1244)
