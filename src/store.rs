@@ -387,6 +387,12 @@ pub trait MediumBackend: Send + Sync {
     /// Re-read the retractions sidecar if it changed. Default no-op.
     fn refresh_retractions(&mut self) {}
 
+    /// The list of memories held back by id (`crate::hold_list`), read now.
+    /// Stores without a file hold nothing.
+    fn hold_list(&self) -> crate::hold_list::HoldList {
+        crate::hold_list::HoldList::default()
+    }
+
     /// ADR-0036 Phase 1: count a recall hit on `id` (`retrieval_count`,
     /// `updated_at`). #977: the default reaches the memory through `get_mut`,
     /// which dirties the whole store; HrmStore overrides it so a recall

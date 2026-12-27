@@ -3462,6 +3462,18 @@ impl MediumBackend for HrmStore {
         HrmStore::refresh_retractions(self)
     }
 
+    fn hold_list(&self) -> crate::hold_list::HoldList {
+        let path = crate::hold_list::sidecar_path(&self.hrm_path);
+        let list = crate::hold_list::HoldList::read(&path);
+        if let Some(why) = list.broken() {
+            eprintln!(
+                "[hold list] WARNING: {} {why}. Every memory is held back from other askers until it is put right.",
+                path.display()
+            );
+        }
+        list
+    }
+
     fn insert(&mut self, mut memory: HyperMemory) -> Result<Uuid, StoreError> {
         let id = memory.id;
 

@@ -33,8 +33,11 @@ pub const LITE_ENV: &str = "KANNAKA_ASK_LITE";
 pub const LITE_TOP_K: usize = 3;
 /// Characters of each memory a lite prompt carries.
 pub const LITE_MEMORY_CHARS: usize = 600;
-/// Marker on a memory cut for a lite prompt.
-pub const LITE_CUT: &str = " [cut]";
+/// Marker on a memory cut for a lite prompt: that it was cut, and by how much.
+pub fn lite_cut(missing: usize) -> String {
+    let s = if missing == 1 { "" } else { "s" };
+    format!(" [cut here, {missing} more character{s}]")
+}
 
 /// `KANNAKA_ASK_FOR_OTHERS=1`: set by a service that passes on what other people
 /// say through the local `ask` or `chat` command. She is then not shown private
@@ -1761,16 +1764,17 @@ fn lite_options(opts: AskOptions<'_>) -> AskOptions<'_> {
     AskOptions {
         recall,
         memory_chars: Some(LITE_MEMORY_CHARS),
-        max_tokens: Some(CHAT_MAX_TOKENS),
+        max_tokens: Some(chat_max_tokens()),
         ..opts
     }
 }
 
-/// `r` with its content cut to `cap` characters plus [`LITE_CUT`].
+/// `r` with its content cut to `cap` characters plus [`lite_cut`].
 fn cut_memory(mut r: RecallResult, cap: usize) -> RecallResult {
-    if r.content.chars().count() > cap {
+    let whole = r.content.chars().count();
+    if whole > cap {
         let mut c: String = r.content.chars().take(cap).collect();
-        c.push_str(LITE_CUT);
+        c.push_str(&lite_cut(whole - cap));
         r.content = c;
     }
     r
@@ -2923,7 +2927,7 @@ mod tests {
         let o = lite_options(remote_ask_options(RemoteAskMode::FullRecall, None, PromptArm::Baseline, Some("j")));
         assert!(matches!(o.recall, RecallMode::Full { top_k } if top_k == LITE_TOP_K));
         assert_eq!(o.memory_chars, Some(LITE_MEMORY_CHARS));
-        assert_eq!(o.max_tokens, Some(CHAT_MAX_TOKENS));
+        assert_eq!(o.max_tokens, Some(chat_max_tokens()));
         assert_eq!(o.journal, Some("j"));
         let a = lite_options(remote_ask_options(RemoteAskMode::Attention, None, PromptArm::Baseline, None));
         assert!(matches!(a.recall, RecallMode::Attention { top_k, .. } if top_k == LITE_TOP_K));

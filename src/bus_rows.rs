@@ -14,6 +14,9 @@
 //! something was left out. None of these can be the anchor of a neighbours
 //! request. [`row`] checks again as each row is written.
 //!
+//! A memory whose id is on the hold list (`crate::hold_list`) is treated as a
+//! private message everywhere here, whatever its label says.
+//!
 //! This is about what leaves on the bus. A local recall is untouched: a
 //! retracted memory is still returned there with its text, marked, beside
 //! the memory that corrects it. Withdrawing the retraction returns the text
@@ -26,6 +29,7 @@
 //! directly.
 
 use crate::attribution::PREFIX_SAID_PRIVATELY;
+use crate::hold_list::HoldList;
 use crate::memory::HyperMemory;
 use crate::openclaw::{KannakaMemorySystem, RecallResult, SystemError};
 
@@ -63,9 +67,11 @@ fn open_memories(sys: &KannakaMemorySystem) -> Result<Vec<&HyperMemory>, SystemE
     let store = &sys.engine.store;
     let facets = store.facet_row_ids();
     let as_of = KannakaMemorySystem::recall_drops_expired().then(crate::medium::hemisphere::recall_now);
+    let held = store.hold_list();
     let mut open = sys.all_memories()?;
     open.retain(|m| {
         withheld_reason(&m.content, store.is_muted(&m.id)).is_none()
+            && !held.holds(&m.id)
             && !m.hallucinated
             && !facets.contains(&m.id)
             && !m.content.starts_with("__consolidation")
@@ -97,8 +103,9 @@ pub fn recall_open(
         beam = open.iter().map(|m| m.id).collect();
     }
     let mut rows = sys.recall_with_beam(&beam, query, top_k)?;
-    // A retraction written since the search began.
-    rows.retain(|r| withheld_reason(&r.content, r.retracted.is_some()).is_none());
+    // A retraction or a hold written since the search began.
+    let held = sys.engine.store.hold_list();
+    rows.retain(|r| withheld_reason(&r.content, r.retracted.is_some()).is_none() && !held.holds(&r.id));
     rows.truncate(top_k);
     Ok(rows)
 }
@@ -123,8 +130,9 @@ pub fn recall_for_asker(
 ) -> Result<Vec<RecallResult>, SystemError> {
     let candidates: Vec<uuid::Uuid> = {
         let facets = sys.engine.store.facet_row_ids();
+        let held = sys.engine.store.hold_list();
         let mut shown = sys.all_memories()?;
-        shown.retain(|m| may_be_shown(m) && !facets.contains(&m.id));
+        shown.retain(|m| may_be_shown(m, &held) && !facets.contains(&m.id));
         match beam {
             Some(size) => crate::agent::attention_beam_among(&shown, query, size),
             None => shown.iter().map(|m| m.id).collect(),
@@ -135,12 +143,13 @@ pub fn recall_for_asker(
     }
     let mut rows = sys.recall_with_beam(&candidates, query, top_k)?;
     let store = &sys.engine.store;
-    rows.retain(|r| store.get(&r.id).ok().flatten().is_some_and(may_be_shown));
+    let held = store.hold_list();
+    rows.retain(|r| store.get(&r.id).ok().flatten().is_some_and(|m| may_be_shown(m, &held)));
     Ok(rows)
 }
 
-fn may_be_shown(m: &HyperMemory) -> bool {
-    !is_private(&m.content) && !m.hallucinated
+fn may_be_shown(m: &HyperMemory, held: &HoldList) -> bool {
+    !is_private(&m.content) && !m.hallucinated && !held.holds(&m.id)
 }
 
 /// How strongly the field answers `query`, for deciding whether to answer a
@@ -151,9 +160,11 @@ pub fn resonance_for_asker(sys: &mut KannakaMemorySystem, query: &str) -> f32 {
     let facets = sys.engine.store.facet_row_ids();
     let rows = sys.recall(query, LOOK).unwrap_or_default();
     let store = &sys.engine.store;
+    let held = store.hold_list();
     rows.iter()
         .find(|r| {
-            !facets.contains(&r.id) && store.get(&r.id).ok().flatten().is_some_and(may_be_shown)
+            !facets.contains(&r.id)
+                && store.get(&r.id).ok().flatten().is_some_and(|m| may_be_shown(m, &held))
         })
         .map_or(0.0, |r| r.strength)
 }
@@ -165,7 +176,7 @@ pub fn resonance_for_asker(sys: &mut KannakaMemorySystem, query: &str) -> f32 {
 /// retraction or a withdrawal written since the last recall counts.
 pub fn anchor_text(store: &mut dyn crate::store::MediumBackend, id: &uuid::Uuid) -> Option<String> {
     store.refresh_retractions();
-    if store.is_muted(id) || store.facet_row_ids().contains(id) {
+    if store.is_muted(id) || store.facet_row_ids().contains(id) || store.hold_list().holds(id) {
         return None;
     }
     let m = store.get(id).ok().flatten()?;
@@ -471,6 +482,72 @@ mod tests {
         let open = sys.remember("the tide table is on the harbour office door").unwrap();
         assert_eq!(anchor_text(&mut *sys.engine.store, &private), None);
         assert!(anchor_text(&mut *sys.engine.store, &open).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held by id: treated as private everywhere, text and label untouched, and
+    /// undone by taking the id out. No restart, no recall in between.
+    #[test]
+    fn a_memory_on_the_hold_list_is_private_until_its_id_is_taken_out() {
+        let _on = crate::facet::decompose_for_test(true);
+        let (mut sys, dir) = temp_sys("held");
+        let text = format!(
+            "{PUBLIC}. The zebrafinch keeper hid the brass key under the stair. \
+             The harbour master never learned where the lantern went."
+        );
+        let held = sys.remember(&text).unwrap();
+        let open = "a brass lantern hangs in the ferry office";
+        let other = sys.remember(open).unwrap();
+        sys.save().unwrap();
+        let list = crate::hold_list::sidecar_path(&dir.join("kannaka.hrm"));
+        let query = "brass key lantern zebrafinch";
+        fn seen(sys: &mut KannakaMemorySystem, query: &str) -> Vec<Vec<uuid::Uuid>> {
+            let ids = |r: Vec<RecallResult>| r.iter().map(|r| r.id).collect::<Vec<_>>();
+            vec![
+                ids(recall_open(sys, query, 8, true).unwrap()),
+                ids(recall_open(sys, query, 8, false).unwrap()),
+                ids(recall_for_asker(sys, query, 8, Some(64)).unwrap()),
+                ids(recall_for_asker(sys, query, 8, None).unwrap()),
+            ]
+        }
+        let all_show = |sys: &mut KannakaMemorySystem| {
+            seen(sys, query).iter().all(|r| r.contains(&held) && r.contains(&other))
+        };
+        assert!(all_show(&mut sys), "before the list both are found");
+        assert_eq!(anchor_text(&mut *sys.engine.store, &held).as_deref(), Some(text.as_str()));
+
+        std::fs::write(&list, format!("# until she decides\n{held}\n")).unwrap();
+        for rows in seen(&mut sys, query) {
+            assert_eq!(rows, [other]);
+        }
+        // A word only the held memory has answers like a word found nowhere.
+        assert!(recall_for_asker(&mut sys, "zebrafinch", 8, Some(64)).unwrap().is_empty());
+        assert_eq!(anchor_text(&mut *sys.engine.store, &held), None);
+        assert!(anchor_text(&mut *sys.engine.store, &other).is_some());
+        // Her own recall and the memory itself are as they were.
+        assert!(sys.recall(query, 8).unwrap().iter().any(|r| r.id == held && r.content == text));
+        assert_eq!(sys.engine.store.get(&held).unwrap().unwrap().content, text);
+
+        // A list that cannot be trusted lets nothing out.
+        std::fs::write(&list, "not an id\n").unwrap();
+        assert!(seen(&mut sys, query).iter().all(|r| r.is_empty()));
+        assert_eq!(resonance_for_asker(&mut sys, query), 0.0);
+
+        std::fs::write(&list, "# decided\n").unwrap();
+        assert!(all_show(&mut sys), "taking the id out undoes it");
+        std::fs::remove_file(&list).unwrap();
+        assert!(all_show(&mut sys));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broadcast_is_not_weighed_by_a_held_memory() {
+        let (mut sys, dir) = temp_sys("held_gate");
+        let id = sys.remember(PUBLIC).unwrap();
+        sys.save().unwrap();
+        assert!(resonance_for_asker(&mut sys, PUBLIC) > 0.0);
+        std::fs::write(crate::hold_list::sidecar_path(&dir.join("kannaka.hrm")), id.to_string()).unwrap();
+        assert_eq!(resonance_for_asker(&mut sys, PUBLIC), 0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

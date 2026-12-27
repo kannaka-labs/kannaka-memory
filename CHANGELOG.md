@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Memories can be held back by id
+
+`<store>.held-back.txt` lists memory ids, one per line. A memory on it is treated as a private message whenever somebody else asks: it is not searched, not an anchor for neighbours, and not shown to the agent. Its text and its label stay as they are, her own recall still has it, and taking the id out undoes it. The list is read again before every answer, so no restart is needed. A list that cannot be read, or holds a line that is not an id, holds back every memory until it is put right; with `KANNAKA_HOLD_LIST_REQUIRED=1` a missing list does the same.
+
+### A memory cut for a short prompt says how much is missing
+
+With `KANNAKA_ASK_LITE=1` a long memory ended in a plain `[cut]`. It now ends in `[cut here, N more characters]`. The same mode also ignored `KANNAKA_CHAT_MAX_TOKENS` and always capped the answer at 512 tokens; it follows the setting now.
+
 ## [0.17.22] — 2026-12-27
 
 ### A served ask says which route answered, and can be left out of the record
