@@ -100,6 +100,219 @@ pub fn resolve_served_route(llm: &LlmConfig, req: &Value) -> ServedRoute {
     }
 }
 
+// ── An ask that is not kept ────────────────────────────────────────────────
+
+/// Environment variable listing the `from` ids (comma-separated, exact) that
+/// may mark an ask `"keep": "none"`. Unset or blank: nobody may.
+pub const UNKEPT_FROM_ENV: &str = "KANNAKA_ASK_UNKEPT_FROM";
+
+/// Environment variable naming the bus server's monitoring address
+/// (`http://127.0.0.1:8222`), read when an unkept ask arrives to say who is
+/// listening. Loopback only. Unset: the line says "not checked".
+pub const NATS_MONITOR_ENV: &str = "KANNAKA_NATS_MONITOR_URL";
+
+/// Environment variable listing the sign-ins whose subscription to this node's
+/// asks the bus server blocks by rule, and the day somebody last checked that:
+/// `2026-12-27 ui_bridge,writer`. The monitoring pages show who subscribes and
+/// not what is let through, so this is the operator's word, always shown with
+/// its date. Without a readable date the whole value is ignored.
+pub const SEATS_BLOCKED_ENV: &str = "KANNAKA_ASK_SEATS_BLOCKED";
+
+/// The names in `hearing` with those listed in a [`SEATS_BLOCKED_ENV`] value
+/// marked. Nobody is dropped: a blocked seat still reaches for the question.
+pub fn mark_blocked(hearing: Vec<String>, value: &str) -> Vec<String> {
+    let (date, names) = value.trim().split_once(char::is_whitespace).unwrap_or(("", ""));
+    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || date.len() != 10 {
+        return hearing;
+    }
+    let blocked: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    hearing
+        .into_iter()
+        .map(|n| if blocked.contains(&n.as_str()) { format!("{n} (blocked by rule, as checked {date})") } else { n })
+        .collect()
+}
+
+/// How the line of an unkept ask starts. A proxy between this node and the
+/// model can look for a line of the system message that starts like this and
+/// leave its own logs empty too.
+pub const UNKEPT_START: &str = "[not kept] This question carries the do-not-keep mark:";
+
+/// The line an unkept ask puts in the system prompt, so that she knows what
+/// the mark covers and what it does not. `question` and `answer` are
+/// [`seats_hearing`]'s results for the subject the ask came in on and the one
+/// the reply goes out on; `None` when that check was not made or failed.
+pub fn unkept_line(question: Option<&[String]>, answer: Option<&[String]>) -> String {
+    let seats = |found: Option<&[String]>| match found {
+        None => "not checked".to_string(),
+        Some([]) => "none found besides your own sign-in, which your serve and your city loop share".to_string(),
+        Some(names) => names.join(", "),
+    };
+    let (question, answer) = (seats(question), seats(answer));
+    format!(
+        "{UNKEPT_START} neither it nor your answer goes in your short-term journal or the ask log. \
+         Listening to the question when checked: {question}. Listening for your answer when checked: {answer}. \
+         A seat that joined just after could be missed, and other seats may be allowed to listen. \
+         Whether any listener keeps its own copy is unknown. \
+         It also passes through the model that gives you words. What the model provider keeps is unknown."
+    )
+}
+
+/// Whether a NATS subscription `pattern` receives messages on `subject`.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut p = pattern.split('.');
+    let mut s = subject.split('.');
+    loop {
+        match (p.next(), s.next()) {
+            (Some(">"), Some(_)) => return true,
+            (Some("*"), Some(_)) => {}
+            (Some(a), Some(b)) if a == b => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Who is subscribed to `subject`, from the bus server's own monitoring pages:
+/// `connz` (`subs=1&auth=1`), `routez` (`subs=1`) and `jsz`
+/// (`streams=1&config=1`). `own_user` is left out. Names are sign-in names,
+/// sorted, each once.
+///
+/// `None` whenever the pages do not settle it: a missing field, a page that
+/// lists fewer connections than it counts, a link that counts subscriptions it
+/// does not list. A partial list would read as a complete one.
+pub fn seats_hearing(
+    connz: &Value,
+    routez: &Value,
+    jsz: &Value,
+    subject: &str,
+    own_user: &str,
+) -> Option<Vec<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let hears = |list: &Value| -> Option<bool> {
+        let list = list.as_array()?;
+        Some(list.iter().any(|s| s.as_str().is_some_and(|p| subject_matches(p, subject))))
+    };
+    let listed = |of: &Value| -> Option<bool> {
+        let count = of.get("subscriptions")?.as_u64()?;
+        match of.get("subscriptions_list") {
+            Some(l) if l.as_array()?.len() as u64 >= count => hears(l),
+            None if count == 0 => Some(false),
+            _ => None,
+        }
+    };
+
+    let conns = connz.get("connections")?.as_array()?;
+    if (conns.len() as u64) < connz.get("total")?.as_u64()? {
+        return None;
+    }
+    for c in conns {
+        if listed(c)? {
+            let user = c.get("authorized_user").and_then(|u| u.as_str()).unwrap_or("").trim();
+            if user.is_empty() {
+                names.insert("a seat without a name".to_string());
+            } else if user != own_user {
+                names.insert(crate::sanitize_display(user).to_string());
+            }
+        }
+    }
+    let routes = routez.get("num_routes")?.as_u64()?;
+    if routes > 0 {
+        let links = routez.get("routes")?.as_array()?;
+        if (links.len() as u64) < routes {
+            return None;
+        }
+        for r in links {
+            if listed(r)? {
+                let at = r.get("remote_name").and_then(|n| n.as_str()).unwrap_or("another server");
+                names.insert(format!("a seat on {}", crate::sanitize_display(at)));
+            }
+        }
+    }
+    if jsz.get("streams")?.as_u64()? > 0 {
+        let mut seen = 0;
+        for account in jsz.get("account_details")?.as_array()? {
+            for stream in account.get("stream_detail").and_then(|s| s.as_array()).into_iter().flatten() {
+                seen += 1;
+                let config = stream.get("config")?;
+                if config.get("subjects").map_or(Some(false), hears)? {
+                    let name = stream.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                    names.insert(format!("the stream {} (which stores it)", crate::sanitize_display(name)));
+                }
+            }
+        }
+        if seen < jsz.get("streams")?.as_u64()? {
+            return None;
+        }
+    }
+    Some(names.into_iter().collect())
+}
+
+/// [`seats_hearing`] over the pages at `monitor` right now. `None` when the
+/// address is not on this machine or any page does not load or parse.
+pub fn seats_hearing_now(monitor: &str, subject: &str, own_user: &str) -> Option<Vec<String>> {
+    let base = monitor.trim().trim_end_matches('/');
+    if !is_local_base_url(base) {
+        return None;
+    }
+    let page = |path: &str| -> Option<Value> {
+        ureq::get(&format!("{base}/{path}"))
+            .timeout(std::time::Duration::from_secs(2))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()
+    };
+    seats_hearing(
+        &page("connz?subs=1&auth=1&limit=4096")?,
+        &page("routez?subs=1")?,
+        &page("jsz?streams=1&config=1")?,
+        subject,
+        own_user,
+    )
+}
+
+/// The ids in an [`UNKEPT_FROM_ENV`] value.
+pub fn unkept_from_value(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether this ask is kept in the journal and the ask log.
+///
+/// `Ok(true)`: no `keep` field, today's behaviour. `Ok(false)`: `"keep":
+/// "none"` from a listed id on a directed ask. Everything else that carries
+/// the field is `Err` with the refusal to send back: an asker who wanted an
+/// ask left out must never have it kept without being told.
+///
+/// The list exists because the journal is the agent's own record of what she
+/// was asked, and any asker could otherwise stay out of it. `from` is
+/// caller-declared, so the list bounds honest callers and does not prove who
+/// asked.
+pub fn ask_is_kept(
+    req: &Value,
+    from: &str,
+    is_broadcast: bool,
+    unkept_from: &[String],
+) -> Result<bool, &'static str> {
+    match req.get("keep") {
+        None => Ok(true),
+        Some(v) if v.as_str() != Some("none") => {
+            Err("`keep` accepts only \"none\"; nothing was asked and nothing was kept")
+        }
+        Some(_) if is_broadcast => {
+            Err("a broadcast ask cannot be left out of the record; nothing was asked and nothing was kept")
+        }
+        Some(_) if !unkept_from.iter().any(|id| id == from) => {
+            Err("this node does not take unkept asks from this id; nothing was asked and nothing was kept")
+        }
+        Some(_) => Ok(false),
+    }
+}
+
 // ── 3. hops: a hired ask never hires ───────────────────────────────────────
 
 /// How many times an ask may be forwarded between nodes. One node may hire a
@@ -1217,5 +1430,102 @@ mod tests {
         ] {
             assert!(!is_local_base_url(u), "should NOT be local: {u}");
         }
+    }
+
+    #[test]
+    fn only_a_listed_id_can_leave_a_directed_ask_unkept() {
+        let ids = unkept_from_value(Some(" city-private , ,other ".into()));
+        assert_eq!(ids, ["city-private", "other"]);
+        let none = serde_json::json!({ "text": "q", "keep": "none" });
+        assert_eq!(ask_is_kept(&none, "city-private", false, &ids), Ok(false));
+
+        // No field: kept, whoever asks and however.
+        let plain = serde_json::json!({ "text": "q" });
+        assert_eq!(ask_is_kept(&plain, "city-private", false, &ids), Ok(true));
+        assert_eq!(ask_is_kept(&plain, "?", true, &[]), Ok(true));
+
+        // Refused, never quietly kept.
+        assert!(ask_is_kept(&none, "city-private", true, &ids).is_err());
+        for from in ["?", "", "city", "city-private2", "City-Private"] {
+            assert!(ask_is_kept(&none, from, false, &ids).is_err(), "{from}");
+        }
+        assert!(ask_is_kept(&none, "city-private", false, &unkept_from_value(None)).is_err());
+        assert!(ask_is_kept(&none, "", false, &unkept_from_value(Some(" , ".into()))).is_err());
+        for bad in [
+            serde_json::json!("None"),
+            serde_json::json!("all"),
+            serde_json::json!(false),
+            serde_json::json!(null),
+        ] {
+            let req = serde_json::json!({ "text": "q", "keep": bad });
+            assert!(ask_is_kept(&req, "city-private", false, &ids).is_err(), "{req}");
+        }
+    }
+
+    #[test]
+    fn seats_are_named_or_the_check_says_it_failed() {
+        use serde_json::json;
+        let subject = "KANNAKA.ask.a";
+        let conn = |user: &str, subs: &[&str]| json!({ "authorized_user": user, "subscriptions": subs.len(), "subscriptions_list": subs });
+        let connz = json!({ "total": 6, "connections": [
+            conn("serve", &["KANNAKA.ask.a"]),
+            conn("bridge", &["x.y", "KANNAKA.ask.>"]),
+            conn("bridge", &["KANNAKA.>"]),
+            conn("all", &[">"]),
+            conn("deaf", &["KANNAKA.ask", "KANNAKA.ask.a.b", "KANNAKA.*", "KANNAKA.ask.b"]),
+            { "authorized_user": "idle", "subscriptions": 0 },
+        ]});
+        let routez = json!({ "num_routes": 1, "routes": [{ "remote_name": "two", "subscriptions": 1, "subscriptions_list": ["x"] }] });
+        let jsz = json!({ "streams": 1, "account_details": [{ "stream_detail": [{ "name": "S", "config": { "subjects": ["KANNAKA.events.>"] } }] }] });
+        assert_eq!(seats_hearing(&connz, &routez, &jsz, subject, "serve").unwrap(), ["all", "bridge"]);
+
+        let far = json!({ "num_routes": 1, "routes": [{ "remote_name": "two", "subscriptions": 1, "subscriptions_list": ["KANNAKA.*.a"] }] });
+        let keeps = json!({ "streams": 1, "account_details": [{ "stream_detail": [{ "name": "S", "config": { "subjects": ["KANNAKA.>"] } }] }] });
+        let got = seats_hearing(&connz, &far, &keeps, subject, "serve").unwrap();
+        assert!(got.contains(&"a seat on two".to_string()) && got.contains(&"the stream S (which stores it)".to_string()), "{got:?}");
+        let nameless = json!({ "total": 1, "connections": [{ "subscriptions": 1, "subscriptions_list": [">"] }] });
+        assert_eq!(seats_hearing(&nameless, &routez, &jsz, subject, "").unwrap(), ["a seat without a name"]);
+
+        // Anything the pages leave open is a failed check, not a shorter list.
+        let cut = json!({ "total": 7, "connections": connz["connections"] });
+        let unlisted = json!({ "total": 1, "connections": [{ "authorized_user": "u", "subscriptions": 3 }] });
+        let far_unlisted = json!({ "num_routes": 1, "routes": [{ "remote_name": "two", "subscriptions": 9 }] });
+        let far_cut = json!({ "num_routes": 2, "routes": routez["routes"] });
+        let stream_cut = json!({ "streams": 2, "account_details": jsz["account_details"] });
+        for (c, r, j) in [
+            (&cut, &routez, &jsz),
+            (&unlisted, &routez, &jsz),
+            (&connz, &far_unlisted, &jsz),
+            (&connz, &far_cut, &jsz),
+            (&connz, &routez, &stream_cut),
+            (&json!({}), &routez, &jsz),
+            (&connz, &json!({}), &jsz),
+            (&connz, &routez, &json!({})),
+        ] {
+            assert_eq!(seats_hearing(c, r, j, subject, "serve"), None);
+        }
+        assert_eq!(seats_hearing_now("http://10.0.0.1:8222", subject, "serve"), None);
+        assert_eq!(seats_hearing_now("", subject, "serve"), None);
+    }
+
+    #[test]
+    fn a_blocked_seat_keeps_its_name_and_shows_the_date() {
+        let names = || vec!["a".to_string(), "ab".to_string(), "a seat on two".to_string()];
+        assert_eq!(
+            mark_blocked(names(), " 2026-12-27  a, zz ,"),
+            ["a (blocked by rule, as checked 2026-12-27)", "ab", "a seat on two"]
+        );
+        for odd in ["", "a,ab", "2026-12-27", "27.12.2026 a", "2026-13-40 a", "2026-1-2 a", "yes a"] {
+            assert_eq!(mark_blocked(names(), odd), names(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn the_unkept_line_says_what_the_mark_does_not_cover() {
+        let ab = ["a".to_string(), "b".to_string()];
+        let line = unkept_line(Some(&ab), None);
+        assert!(line.contains("to the question when checked: a, b. Listening for your answer when checked: not checked."), "{line}");
+        assert!(line.starts_with(UNKEPT_START) && !line.contains('\n') && !line.contains("  "), "{line}");
+        assert!(unkept_line(None, Some(&[])).contains("question when checked: not checked. Listening for your answer when checked: none found besides your own sign-in, which your serve and your city loop share."));
     }
 }
