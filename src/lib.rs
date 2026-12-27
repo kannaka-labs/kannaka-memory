@@ -99,6 +99,8 @@ pub mod paradox;
 pub mod queen;
 /// Memory rows as they leave on the bus: a private message is id and strength only.
 pub mod bus_rows;
+/// Memories held back by id, from a list beside the store; texts and labels stay.
+pub mod hold_list;
 pub mod invariant;
 pub mod cmf;
 pub mod consciousness;
