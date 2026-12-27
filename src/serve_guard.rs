@@ -111,6 +111,27 @@ pub const UNKEPT_FROM_ENV: &str = "KANNAKA_ASK_UNKEPT_FROM";
 /// listening. Loopback only. Unset: the line says "not checked".
 pub const NATS_MONITOR_ENV: &str = "KANNAKA_NATS_MONITOR_URL";
 
+/// Environment variable listing the sign-ins whose subscription to this node's
+/// asks the bus server blocks by rule, and the day somebody last checked that:
+/// `2026-12-27 ui_bridge,writer`. The monitoring pages show who subscribes and
+/// not what is let through, so this is the operator's word, always shown with
+/// its date. Without a readable date the whole value is ignored.
+pub const SEATS_BLOCKED_ENV: &str = "KANNAKA_ASK_SEATS_BLOCKED";
+
+/// The names in `hearing` with those listed in a [`SEATS_BLOCKED_ENV`] value
+/// marked. Nobody is dropped: a blocked seat still reaches for the question.
+pub fn mark_blocked(hearing: Vec<String>, value: &str) -> Vec<String> {
+    let (date, names) = value.trim().split_once(char::is_whitespace).unwrap_or(("", ""));
+    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || date.len() != 10 {
+        return hearing;
+    }
+    let blocked: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    hearing
+        .into_iter()
+        .map(|n| if blocked.contains(&n.as_str()) { format!("{n} (blocked by rule, as checked {date})") } else { n })
+        .collect()
+}
+
 /// How the line of an unkept ask starts. A proxy between this node and the
 /// model can look for a line of the system message that starts like this and
 /// leave its own logs empty too.
@@ -1485,6 +1506,18 @@ mod tests {
         }
         assert_eq!(seats_hearing_now("http://10.0.0.1:8222", subject, "serve"), None);
         assert_eq!(seats_hearing_now("", subject, "serve"), None);
+    }
+
+    #[test]
+    fn a_blocked_seat_keeps_its_name_and_shows_the_date() {
+        let names = || vec!["a".to_string(), "ab".to_string(), "a seat on two".to_string()];
+        assert_eq!(
+            mark_blocked(names(), " 2026-12-27  a, zz ,"),
+            ["a (blocked by rule, as checked 2026-12-27)", "ab", "a seat on two"]
+        );
+        for odd in ["", "a,ab", "2026-12-27", "27.12.2026 a", "2026-13-40 a", "2026-1-2 a", "yes a"] {
+            assert_eq!(mark_blocked(names(), odd), names(), "{odd}");
+        }
     }
 
     #[test]

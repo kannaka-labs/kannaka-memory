@@ -1343,8 +1343,10 @@ fn _handle_serve_msg(
         let monitor = std::env::var(kannaka_memory::serve_guard::NATS_MONITOR_ENV).unwrap_or_default();
         let own = std::env::var("NATS_USER").unwrap_or_default();
         let hearing = |subject: &str| kannaka_memory::serve_guard::seats_hearing_now(&monitor, subject, &own);
+        let blocked = std::env::var(kannaka_memory::serve_guard::SEATS_BLOCKED_ENV).unwrap_or_default();
+        let question = hearing(&msg.subject).map(|h| kannaka_memory::serve_guard::mark_blocked(h, &blocked));
         let line = kannaka_memory::serve_guard::unkept_line(
-            hearing(&msg.subject).as_deref(),
+            question.as_deref(),
             hearing(&reply_to).as_deref(),
         );
         Some(match journal_section {
