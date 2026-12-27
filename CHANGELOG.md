@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.17.23] — 2026-12-27
 
 ### Memories can be held back by id
 
