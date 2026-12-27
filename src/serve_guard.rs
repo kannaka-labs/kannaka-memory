@@ -100,6 +100,60 @@ pub fn resolve_served_route(llm: &LlmConfig, req: &Value) -> ServedRoute {
     }
 }
 
+// ── An ask that is not kept ────────────────────────────────────────────────
+
+/// Environment variable listing the `from` ids (comma-separated, exact) that
+/// may mark an ask `"keep": "none"`. Unset or blank: nobody may.
+pub const UNKEPT_FROM_ENV: &str = "KANNAKA_ASK_UNKEPT_FROM";
+
+/// The line an unkept ask puts in the system prompt, so that she knows it when
+/// she answers. A proxy between this node and the model can look for this
+/// exact line in the system message and leave its own logs empty too.
+pub const UNKEPT_LINE: &str = "[not kept] This question carries the do-not-keep mark: \
+     neither it nor your answer goes in your short-term journal or the ask log.";
+
+/// The ids in an [`UNKEPT_FROM_ENV`] value.
+pub fn unkept_from_value(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether this ask is kept in the journal and the ask log.
+///
+/// `Ok(true)`: no `keep` field, today's behaviour. `Ok(false)`: `"keep":
+/// "none"` from a listed id on a directed ask. Everything else that carries
+/// the field is `Err` with the refusal to send back: an asker who wanted an
+/// ask left out must never have it kept without being told.
+///
+/// The list exists because the journal is the agent's own record of what she
+/// was asked, and any asker could otherwise stay out of it. `from` is
+/// caller-declared, so the list bounds honest callers and does not prove who
+/// asked.
+pub fn ask_is_kept(
+    req: &Value,
+    from: &str,
+    is_broadcast: bool,
+    unkept_from: &[String],
+) -> Result<bool, &'static str> {
+    match req.get("keep") {
+        None => Ok(true),
+        Some(v) if v.as_str() != Some("none") => {
+            Err("`keep` accepts only \"none\"; nothing was asked and nothing was kept")
+        }
+        Some(_) if is_broadcast => {
+            Err("a broadcast ask cannot be left out of the record; nothing was asked and nothing was kept")
+        }
+        Some(_) if !unkept_from.iter().any(|id| id == from) => {
+            Err("this node does not take unkept asks from this id; nothing was asked and nothing was kept")
+        }
+        Some(_) => Ok(false),
+    }
+}
+
 // ── 3. hops: a hired ask never hires ───────────────────────────────────────
 
 /// How many times an ask may be forwarded between nodes. One node may hire a
@@ -1216,6 +1270,36 @@ mod tests {
             "http://notlocalhost/v1",
         ] {
             assert!(!is_local_base_url(u), "should NOT be local: {u}");
+        }
+    }
+
+    #[test]
+    fn only_a_listed_id_can_leave_a_directed_ask_unkept() {
+        let ids = unkept_from_value(Some(" city-private , ,other ".into()));
+        assert_eq!(ids, ["city-private", "other"]);
+        let none = serde_json::json!({ "text": "q", "keep": "none" });
+        assert_eq!(ask_is_kept(&none, "city-private", false, &ids), Ok(false));
+
+        // No field: kept, whoever asks and however.
+        let plain = serde_json::json!({ "text": "q" });
+        assert_eq!(ask_is_kept(&plain, "city-private", false, &ids), Ok(true));
+        assert_eq!(ask_is_kept(&plain, "?", true, &[]), Ok(true));
+
+        // Refused, never quietly kept.
+        assert!(ask_is_kept(&none, "city-private", true, &ids).is_err());
+        for from in ["?", "", "city", "city-private2", "City-Private"] {
+            assert!(ask_is_kept(&none, from, false, &ids).is_err(), "{from}");
+        }
+        assert!(ask_is_kept(&none, "city-private", false, &unkept_from_value(None)).is_err());
+        assert!(ask_is_kept(&none, "", false, &unkept_from_value(Some(" , ".into()))).is_err());
+        for bad in [
+            serde_json::json!("None"),
+            serde_json::json!("all"),
+            serde_json::json!(false),
+            serde_json::json!(null),
+        ] {
+            let req = serde_json::json!({ "text": "q", "keep": bad });
+            assert!(ask_is_kept(&req, "city-private", false, &ids).is_err(), "{req}");
         }
     }
 }

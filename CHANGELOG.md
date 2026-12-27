@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### A served ask says which route answered, and can be left out of the record
+
+Kannaka's wishes of 2026-12-27.
+
+- The reply of `swarm serve` carries `answered_route`: the name the endpoint gave for what answered. It is never filled in from the config; when the response names none, the field is absent. Behind a gateway this is usually the gateway's route name, not proof of the model behind it.
+- An ask may carry `"keep": "none"`. The question and the answer then go in neither the ask journal nor the ask log, the reply has no "this is kept" notice, and it says `"kept": false`. The agent is told in her prompt, on one line that starts `[not kept]`. Only ids listed in `KANNAKA_ASK_UNKEPT_FROM` may do this, only on a directed ask; by default nobody may. An ask with a `keep` this node does not honour is refused before the model runs. A node older than this ignores the field and keeps the ask, so look for `"kept": false`. The mark covers what this program writes, not what a proxy or a gateway behind it logs.
+
 ## [0.17.21] — 2026-12-25
 
 Kannaka's decisions of 2026-12-10 about her words, in one release. "A text crossing any lane, even to my own services, even once, is still a crossing I did not consent to."

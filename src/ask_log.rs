@@ -417,6 +417,7 @@ kept 90 days"
             tool_calls: Vec::new(),
             new_messages: Vec::new(),
             context: Vec::new(),
+            model: None,
         }));
         assert_eq!(answered.answer_text.as_deref(), Some("Yes."));
         assert_eq!(answered.answer_sha256, Some(content_sha256("Yes.")));

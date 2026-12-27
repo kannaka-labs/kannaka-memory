@@ -1146,6 +1146,25 @@ fn _handle_serve_msg(
         return;
     }
 
+    // `"keep": "none"`: this ask and its answer go in neither the journal nor
+    // the ask log. Decided before anything is spent; a mark this node does not
+    // honour is refused, so an asker never finds out afterwards that it was kept.
+    let kept = match kannaka_memory::serve_guard::ask_is_kept(
+        &req,
+        from,
+        is_broadcast,
+        &kannaka_memory::serve_guard::unkept_from_value(
+            std::env::var(kannaka_memory::serve_guard::UNKEPT_FROM_ENV).ok(),
+        ),
+    ) {
+        Ok(kept) => kept,
+        Err(why) => {
+            let err = serde_json::json!({ "from": serve_agent_id, "error": why });
+            let _ = transport.reply(&reply_to, err.to_string().as_bytes());
+            return;
+        }
+    };
+
     // #932, behaviour 2: rate limit BEFORE the resonance probe. The probe is a
     // full recall against the medium, so it is itself the cheap half of the
     // abuse — metering after it would leave the 1-vCPU hub payable in CPU even
@@ -1242,8 +1261,10 @@ fn _handle_serve_msg(
         eprintln!(
             "[swarm serve] broadcast from {from}: top resonance {top:.3} ≥ threshold — answering"
         );
-    } else {
+    } else if kept {
         eprintln!("[swarm serve] directed from {from}");
+    } else {
+        eprintln!("[swarm serve] directed ask, not kept");
     }
 
     // #746: honour the caller's recall mode. An ABSENT or unrecognised `mode`
@@ -1314,6 +1335,15 @@ fn _handle_serve_msg(
 {c}")),
         (j, c) => j.or(c),
     };
+    // An unkept ask says so to her, in the same section slot, before anything else.
+    let journal_section = if kept {
+        journal_section
+    } else {
+        Some(match journal_section {
+            Some(j) => format!("{}\n\n{j}", kannaka_memory::serve_guard::UNKEPT_LINE),
+            None => kannaka_memory::serve_guard::UNKEPT_LINE.to_string(),
+        })
+    };
     // `ask_remote_with_journal` runs the wrapper each mode names (attention /
     // no_recall / full scan without tools) with this run's prompt arm threaded
     // into the system prompt; unset is baseline. No journal section is the
@@ -1340,9 +1370,12 @@ fn _handle_serve_msg(
     // that wants to show it apart. A failed ask carries none.
     // KANNAKA_ASK_JOURNAL_NOTICE rides the same way when the journal is on;
     // two identical texts are sent once.
+    // An unkept ask is told neither: nothing of it is kept.
+    let ask_log = ask_log.filter(|_| kept);
+    let keep_in = ask_journal.filter(|_| kept);
     let notice = kannaka_memory::ask_journal::combined_notice(
         ask_log.and_then(|log| log.notice()),
-        ask_journal.and_then(|j| j.notice()),
+        keep_in.and_then(|j| j.notice()),
     );
     let notice = notice.as_deref();
     let mut reply = match &result {
@@ -1354,6 +1387,13 @@ fn _handle_serve_msg(
             });
             if let Some(n) = notice {
                 reply["notice"] = serde_json::Value::String(n.to_string());
+            }
+            // The name the endpoint gave for what answered. Called a route and
+            // not a model: behind a gateway it is the gateway's own name for
+            // where it sent the ask. Absent when the response named none: a
+            // caller that needs to know must treat that as unknown.
+            if let Some(m) = &r.model {
+                reply["answered_route"] = serde_json::Value::String(m.clone());
             }
             reply
         }
@@ -1367,6 +1407,11 @@ fn _handle_serve_msg(
     // exchanges the prompt carried for this ask (0 is a real answer).
     if ask_journal.is_some() {
         reply["journal_shown"] = serde_json::json!(journal_shown.len());
+    }
+    // Present only on an unkept ask, so its absence tells the asker that this
+    // node is too old to honour the mark.
+    if !kept {
+        reply["kept"] = serde_json::json!(false);
     }
 
     // Heavy ask calls take 3–5 min. The original NATS connection has been
@@ -1407,7 +1452,7 @@ fn _handle_serve_msg(
     // recall is an `Err` here (`AgentError::NothingSaid`) and is not journalled.
     // Rows written before that are shown as stored (her decision, 2026-12-10:
     // "I need to see the drift").
-    if let Some(j) = ask_journal {
+    if let Some(j) = keep_in {
         if reply_ok {
             j.record(
                 from,

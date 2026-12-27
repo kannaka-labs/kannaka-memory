@@ -938,6 +938,7 @@ impl AnthropicClient {
         };
         let reader = BufReader::new(r.into_reader());
         let mut assembled = String::new();
+        let mut model = Value::Null;
         // SSE format: alternating `event: <name>` and `data: <json>` lines,
         // separated by blank lines. We only need the data lines — the
         // event type can be inferred from the JSON shape.
@@ -965,12 +966,13 @@ impl AnthropicClient {
                         on_chunk(text);
                     }
                 }
+                "message_start" => model = v["message"]["model"].clone(),
                 "message_stop" => break,
                 "error" => {
                     let msg = v["error"]["message"].as_str().unwrap_or("stream error").to_string();
                     return Err(AgentError::Api { status: 0, body: msg });
                 }
-                _ => {} // message_start, content_block_start/stop, ping, etc.
+                _ => {} // content_block_start/stop, ping, etc.
             }
         }
         // Synthesize a non-streaming-shaped response so the caller can
@@ -979,6 +981,7 @@ impl AnthropicClient {
             "content": [{ "type": "text", "text": assembled }],
             "role": "assistant",
             "stop_reason": "end_turn",
+            "model": model,
         }))
     }
 }
@@ -1089,6 +1092,7 @@ impl OllamaClient {
         Ok(json!({
             "content": [{"type": "text", "text": content_text}],
             "stop_reason": "end_turn",
+            "model": v.get("model"),
         }))
     }
 }
@@ -1186,6 +1190,7 @@ impl OpenAIClient {
         Ok(json!({
             "content": [{"type": "text", "text": content_text}],
             "stop_reason": "end_turn",
+            "model": v.get("model"),
         }))
     }
 }
@@ -1399,6 +1404,17 @@ pub struct TurnResult {
     /// Carried out so a caller (`KANNAKA_ASK_LOG`) can record what the model
     /// was shown; the prompt itself is built from the same vector.
     pub context: Vec<RecallResult>,
+    /// The model the provider's response says answered ([`answered_model`]).
+    /// `None` when the response named none; never filled in from the config.
+    pub model: Option<String>,
+}
+
+/// The `model` a provider's response carries, trimmed; `None` when it is
+/// missing, blank or not a string. A gateway may put its own route name here,
+/// so this is what the endpoint reported, not proof of what ran behind it.
+fn answered_model(response: &Value) -> Option<String> {
+    let name = response.get("model")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 pub struct ToolCallRecord {
@@ -1577,6 +1593,7 @@ pub fn ask_with_opts(
             tool_calls: Vec::new(),
             new_messages: vec![assistant],
             context: Vec::new(),
+            model: answered_model(&response),
         }
     };
     lap("llm_turn", &mut t);
@@ -2137,6 +2154,7 @@ fn chat_turn_inner<F: FnMut(&str)>(
         tool_calls: Vec::new(),
         new_messages: vec![Message::assistant(blocks)],
         context: surfaced,
+        model: answered_model(&response),
     })
 }
 
@@ -2180,6 +2198,7 @@ fn run_tool_loop(
                 tool_calls,
                 new_messages,
                 context: Vec::new(),
+                model: answered_model(&response),
             });
         }
 
@@ -2331,6 +2350,21 @@ mod remote_ask_mode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name is the response's or nothing: a missing one is not filled in.
+    #[test]
+    fn answered_model_is_what_the_response_said() {
+        let named = json!({ "content": [], "model": " claude-opus-5-6 " });
+        assert_eq!(answered_model(&named).as_deref(), Some("claude-opus-5-6"));
+        for r in [
+            json!({ "content": [] }),
+            json!({ "model": null }),
+            json!({ "model": "  " }),
+            json!({ "model": 5 }),
+        ] {
+            assert_eq!(answered_model(&r), None, "{r}");
+        }
+    }
 
     #[test]
     fn the_chat_reply_cap_is_512_unless_a_whole_number_says_otherwise() {
