@@ -1403,6 +1403,15 @@ fn _handle_serve_msg(
             if let Some(m) = &r.model {
                 reply["answered_route"] = serde_json::Value::String(m.clone());
             }
+            // An unkept ask is also told how it was asked, when a proxy in
+            // front of the model says so. These go in the reply and in no log.
+            // `fallbacks_off` is only ever `true`: absent means not confirmed.
+            if !kept {
+                if r.asked.fallbacks_off {
+                    reply["fallbacks_off"] = serde_json::json!(true);
+                }
+                reply["answered_model"] = serde_json::json!(r.asked.model.as_deref().unwrap_or("not reported"));
+            }
             reply
         }
         Err(e) => serde_json::json!({

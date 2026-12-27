@@ -1191,6 +1191,8 @@ impl OpenAIClient {
             "content": [{"type": "text", "text": content_text}],
             "stop_reason": "end_turn",
             "model": v.get("model"),
+            "fallbacks_off": v.get("fallbacks_off"),
+            "answered_model": v.get("answered_model"),
         }))
     }
 }
@@ -1407,6 +1409,30 @@ pub struct TurnResult {
     /// The model the provider's response says answered ([`answered_model`]).
     /// `None` when the response named none; never filled in from the config.
     pub model: Option<String>,
+    /// What a proxy in front of the model says about how it was asked.
+    pub asked: AskedHow,
+}
+
+/// Facts a proxy between this node and the model may put beside its answer.
+/// Both are its own statement; a plain provider sends neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskedHow {
+    /// `fallbacks_off: true` in the response: every request for this answer
+    /// told the gateway not to fall back. Anything else is `false`.
+    pub fallbacks_off: bool,
+    /// `answered_model` in the response: the model the gateway names as behind
+    /// the answer. `None` when it named none.
+    pub model: Option<String>,
+}
+
+impl AskedHow {
+    fn of(response: &Value) -> Self {
+        let name = response.get("answered_model").and_then(|m| m.as_str()).unwrap_or("").trim();
+        Self {
+            fallbacks_off: response.get("fallbacks_off") == Some(&Value::Bool(true)),
+            model: (!name.is_empty()).then(|| name.to_string()),
+        }
+    }
 }
 
 /// The `model` a provider's response carries, trimmed; `None` when it is
@@ -1594,6 +1620,7 @@ pub fn ask_with_opts(
             new_messages: vec![assistant],
             context: Vec::new(),
             model: answered_model(&response),
+            asked: AskedHow::of(&response),
         }
     };
     lap("llm_turn", &mut t);
@@ -2155,6 +2182,7 @@ fn chat_turn_inner<F: FnMut(&str)>(
         new_messages: vec![Message::assistant(blocks)],
         context: surfaced,
         model: answered_model(&response),
+        asked: AskedHow::of(&response),
     })
 }
 
@@ -2199,6 +2227,7 @@ fn run_tool_loop(
                 new_messages,
                 context: Vec::new(),
                 model: answered_model(&response),
+                asked: AskedHow::of(&response),
             });
         }
 
@@ -2350,6 +2379,21 @@ mod remote_ask_mode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the plain statement counts; anything else reads as not said.
+    #[test]
+    fn asked_how_is_what_the_response_said() {
+        let said = json!({ "fallbacks_off": true, "answered_model": " a/b " });
+        assert_eq!(AskedHow::of(&said), AskedHow { fallbacks_off: true, model: Some("a/b".into()) });
+        for r in [
+            json!({ "model": "route" }),
+            json!({ "fallbacks_off": "true", "answered_model": 5 }),
+            json!({ "fallbacks_off": 1, "answered_model": " " }),
+            json!({ "fallbacks_off": false, "answered_model": null }),
+        ] {
+            assert_eq!(AskedHow::of(&r), AskedHow::default(), "{r}");
+        }
+    }
 
     /// The name is the response's or nothing: a missing one is not filled in.
     #[test]
