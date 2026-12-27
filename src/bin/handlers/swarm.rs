@@ -1339,9 +1339,17 @@ fn _handle_serve_msg(
     let journal_section = if kept {
         journal_section
     } else {
+        // Who is listening, asked of the bus server now and not remembered.
+        let monitor = std::env::var(kannaka_memory::serve_guard::NATS_MONITOR_ENV).unwrap_or_default();
+        let own = std::env::var("NATS_USER").unwrap_or_default();
+        let hearing = |subject: &str| kannaka_memory::serve_guard::seats_hearing_now(&monitor, subject, &own);
+        let line = kannaka_memory::serve_guard::unkept_line(
+            hearing(&msg.subject).as_deref(),
+            hearing(&reply_to).as_deref(),
+        );
         Some(match journal_section {
-            Some(j) => format!("{}\n\n{j}", kannaka_memory::serve_guard::UNKEPT_LINE),
-            None => kannaka_memory::serve_guard::UNKEPT_LINE.to_string(),
+            Some(j) => format!("{line}\n\n{j}"),
+            None => line,
         })
     };
     // `ask_remote_with_journal` runs the wrapper each mode names (attention /
@@ -1438,8 +1446,10 @@ fn _handle_serve_msg(
             }
         },
     };
-    if reply_ok {
+    if reply_ok && kept {
         eprintln!("[swarm serve] replied on {reply_to}");
+    } else if reply_ok {
+        eprintln!("[swarm serve] replied");
     }
 
     // KANNAKA_ASK_JOURNAL: keep the exchange so a later ask can be shown it.
