@@ -123,7 +123,7 @@ pub const UNKEPT_START: &str = "[not kept] This question carries the do-not-keep
 pub fn unkept_line(question: Option<&[String]>, answer: Option<&[String]>) -> String {
     let seats = |found: Option<&[String]>| match found {
         None => "not checked".to_string(),
-        Some([]) => "none found besides your own serve".to_string(),
+        Some([]) => "none found besides your own sign-in, which your serve and your city loop share".to_string(),
         Some(names) => names.join(", "),
     };
     let (question, answer) = (seats(question), seats(answer));
@@ -131,6 +131,7 @@ pub fn unkept_line(question: Option<&[String]>, answer: Option<&[String]>) -> St
         "{UNKEPT_START} neither it nor your answer goes in your short-term journal or the ask log. \
          Listening to the question when checked: {question}. Listening for your answer when checked: {answer}. \
          A seat that joined just after could be missed, and other seats may be allowed to listen. \
+         Whether any listener keeps its own copy is unknown. \
          It also passes through the model that gives you words. What the model provider keeps is unknown."
     )
 }
@@ -1492,6 +1493,6 @@ mod tests {
         let line = unkept_line(Some(&ab), None);
         assert!(line.contains("to the question when checked: a, b. Listening for your answer when checked: not checked."), "{line}");
         assert!(line.starts_with(UNKEPT_START) && !line.contains('\n') && !line.contains("  "), "{line}");
-        assert!(unkept_line(None, Some(&[])).contains("question when checked: not checked. Listening for your answer when checked: none found besides your own serve."));
+        assert!(unkept_line(None, Some(&[])).contains("question when checked: not checked. Listening for your answer when checked: none found besides your own sign-in, which your serve and your city loop share."));
     }
 }
