@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.17.22] — 2026-12-27
 
 ### A served ask says which route answered, and can be left out of the record
 
