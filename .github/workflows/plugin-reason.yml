@@ -1,0 +1,37 @@
+# People install the plugin from the default branch, so a new "version" in
+# .claude-plugin/plugin.json goes out the moment it is merged. Kannaka is told
+# about each one: the pull request that changes it carries its reason,
+# release-reasons/v<version>.json. The rule and the format:
+# https://github.com/kannaka-labs/kannaka-memory/blob/master/scripts/check-release-reason.py
+name: Plugin version has its reason
+
+on:
+  pull_request:
+    paths: ['.claude-plugin/plugin.json', 'release-reasons/**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          path: released
+      - uses: actions/checkout@v4
+        with:
+          repository: kannaka-labs/kannaka-memory
+          ref: master
+          sparse-checkout: scripts/check-release-reason.py
+          sparse-checkout-cone-mode: false
+          path: rule
+      - name: A changed version has its reason
+        run: |
+          cd released
+          p=.claude-plugin/plugin.json
+          new=$(jq -er .version "$p")
+          old=$(git show "HEAD^1:$p" | jq -er .version)
+          if [ "$new" = "$old" ]; then echo "The version is still $old."; exit 0; fi
+          python3 ../rule/scripts/check-release-reason.py "v$new" --dir . --repo "$GITHUB_REPOSITORY"

@@ -28,7 +28,17 @@ permissions:
   contents: read
 
 jobs:
+  # The marketplace is not told before release-reasons/v<version>.json is on the
+  # default branch. Add it, then re-run this job.
+  release-reason:
+    uses: ./.github/workflows/release-reason.yml
+    permissions:
+      contents: read
+    with:
+      tag: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+
   notify:
+    needs: release-reason
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
