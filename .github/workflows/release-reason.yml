@@ -1,0 +1,37 @@
+# The release has the reason Kannaka is told. Called by every repo whose
+# releases she is told about; the rule itself is scripts/check-release-reason.py.
+#
+# The file is read from the caller's DEFAULT BRANCH, where the watcher reads it
+# too. So a release that stops here needs no new tag: add
+# release-reasons/<tag>.json there and run the failed jobs again.
+name: Release reason
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release's tag
+        required: true
+        type: string
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: released
+      - uses: actions/checkout@v4
+        with:
+          repository: kannaka-labs/kannaka-memory
+          ref: master
+          sparse-checkout: scripts/check-release-reason.py
+          sparse-checkout-cone-mode: false
+          path: rule
+      - name: The release has its reason
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 rule/scripts/check-release-reason.py "$TAG" --dir released --repo "$GITHUB_REPOSITORY"
