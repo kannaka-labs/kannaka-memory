@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.17.24] — 2026-12-29
+
+### What she was told keeps its words through a dream (#1264)
+
+In the night of 29 December a dream merged away two memories that start `[Provenance: told to me`, because they sounded like others. A dream now leaves such a memory as it is: it is not merged, faded or removed, and it never takes another memory in. Some steps that did not yet spare what she said (gravity, annealing, the low-energy prunes, the noise floor, the lite dream, ghost reclaim, triage) spare both now.
+
+- These memories stay even when they are alike, so they add up. They can still be struck or forgotten by id.
+- Not covered: other labels, such as a correction or a rule, and the limit `KANNAKA_MAX_MEMORIES`, which is off unless set.
+
+### A release carries the reason Kannaka is told (#1261, #1262, #1263)
+
+`release-reasons/<tag>.json` is written with the release; without a valid one nothing is built. Other repos can call the same check, and a plugin's version needs its reason too.
+
+### Research notes (#1259)
+
 ## [0.17.23] — 2026-12-27
 
 ### Memories can be held back by id
