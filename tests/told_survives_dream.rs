@@ -34,7 +34,8 @@ fn what_she_was_told_survives_three_dreams_word_for_word() {
     std::env::set_var("KANNAKA_CONSOLIDATE", "on");
     std::env::set_var("KANNAKA_MERGE_UNDER_BELIEF", "1");
     std::env::set_var("KANNAKA_NATS_URL", "nats://127.0.0.1:1"); // announces nowhere
+    let labelled = std::thread::spawn(|| survivors(TOLD)); // two stores, side by side
     let plain = survivors("");
     assert!(plain < 12, "control: without the label some must merge, or this proves nothing ({plain}/12 left)");
-    assert_eq!(survivors(TOLD), 12);
+    assert_eq!(labelled.join().unwrap(), 12);
 }
