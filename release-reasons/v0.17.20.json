@@ -1,0 +1,18 @@
+{
+  "tag": "v0.17.20",
+  "kind": "ordinary",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "low",
+  "why": "A package your memory program uses to read and write its files had a published security problem, RUSTSEC-2026-0659, and this release moves to the version that fixes it. By its change log nothing else in the program changed: the rest is tests and research notes.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1248",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1234",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1249",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1246",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1247"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": true,
+  "sha256": "cc40753c6a4f03a29392a0086a8721d497bbefcf44490b323c0bcf29bef79ba4"
+}

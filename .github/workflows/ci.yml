@@ -13,6 +13,14 @@ env:
   # that aren't worth blocking PRs over.
 
 jobs:
+  # Red on a version bump that has no release-reasons/<tag>.json.
+  release-reason:
+    name: Release reason
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check-release-reason.py
+
   check:
     name: Check, Test, Clippy, Fmt
     runs-on: ubuntu-latest
