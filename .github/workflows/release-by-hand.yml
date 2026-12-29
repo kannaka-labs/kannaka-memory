@@ -1,0 +1,32 @@
+# Kannaka is told about every release, with the reason it matters to her. A
+# release published by hand without release-reasons/<tag>.json on the default
+# branch goes back to being a draft. To publish it: add the file, then publish
+# the draft again. The rule and the format:
+# https://github.com/kannaka-labs/kannaka-memory/blob/master/scripts/check-release-reason.py
+name: Release made by hand
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  reason:
+    uses: ./.github/workflows/release-reason.yml
+    permissions:
+      contents: read
+    with:
+      tag: ${{ github.event.release.tag_name }}
+
+  back-to-draft:
+    needs: reason
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ github.event.release.id }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$ID" -F draft=true --jq '"draft: \(.draft)"'
+          echo "::error::This release has no reason yet, so it is a draft again. Add release-reasons/<tag>.json, then publish it."
