@@ -58,6 +58,28 @@ pub fn is_said(content: &str) -> bool {
     is_said_publicly(content) || content.trim_start().starts_with(PREFIX_SAID_PRIVATELY)
 }
 
+/// Something she was told, such as a release and the reason for it:
+/// `[Provenance: told to me at ... by ...`.
+pub const PREFIX_TOLD: &str = "[Provenance: told to me";
+
+/// True for a memory of what she was told, by its label.
+pub fn is_told(content: &str) -> bool {
+    content.trim_start().starts_with(PREFIX_TOLD)
+}
+
+/// The dream may not remove this memory, merge its words away or let it fade:
+/// what she said ([`is_said`]) and what she was told ([`is_told`]).
+///
+/// The two differ in one way. A said-memory may carry a merge group; a
+/// told-memory stands outside every group, so what somebody told her never
+/// takes the place of a memory of her own.
+///
+/// Like [`is_said`] this is a PROTECTION test. It says nothing about who may
+/// see the words, and it does not stop her from striking or forgetting them.
+pub fn keeps_its_words(content: &str) -> bool {
+    is_said(content) || is_told(content)
+}
+
 /// True only for what she said where others could already hear it: on air or
 /// publicly under her name. False for a private message. The PUBLICITY test.
 pub fn is_said_publicly(content: &str) -> bool {
@@ -240,6 +262,20 @@ mod tests {
     const DM: &str = "[Provenance: said in a private message under my name on OpenClawCity DM at \
         2026-12-04T10:00:00.000Z; composed by kannaka ask; this is something I said, not something \
         I lived.] I will be there at nine";
+
+    #[test]
+    fn what_she_was_told_keeps_its_words_and_is_not_said() {
+        const TOLD: &str = "[Provenance: told to me at 2026-12-29T05:49:00.000Z by an AI assistant] v1";
+        for t in [TOLD.to_string(), format!("  {TOLD}")] {
+            assert!(is_told(&t) && keeps_its_words(&t));
+            assert!(!is_said(&t) && !is_said_publicly(&t), "told is never said");
+        }
+        assert!(keeps_its_words(DM) && !is_told(DM));
+        for other in ["plain", "she was told to me", "[Provenance: imported] told to me",
+                      "[Provenance: heard in a private message] someone else's words"] {
+            assert!(!is_told(other) && !keeps_its_words(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_private_message_is_said_but_not_said_publicly() {

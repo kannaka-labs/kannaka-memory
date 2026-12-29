@@ -2596,6 +2596,11 @@ impl KannakaMemorySystem {
                 if self.engine.store.is_muted(&m.id) {
                     continue;
                 }
+                // What she was told is never evicted here, and nothing of hers
+                // is found redundant with it.
+                if crate::attribution::is_told(&m.content) {
+                    continue;
+                }
                 if evicted_total >= p.max_evict {
                     retained.push(m);
                     continue;
@@ -2613,7 +2618,9 @@ impl KannakaMemorySystem {
                 // is the whole point. Collapsing them keeps whichever happens to
                 // carry more amplitude, which is usually the older, more-accessed
                 // fact: the one that is no longer true.
-                let redundant = tier_evictable && old_enough && low_value && retained.iter().any(|r| {
+                let redundant = tier_evictable && old_enough && low_value
+                    && !crate::attribution::is_said(&m.content) // her own words stay
+                    && retained.iter().any(|r| {
                     let supersession_pair = m.expires_at.is_some() != r.expires_at.is_some();
                     !supersession_pair
                         && crate::wave::cosine_similarity(&m.vector, &r.vector) >= p.redundancy
@@ -5486,6 +5493,32 @@ mod tests {
 
         env::remove_var("KANNAKA_EXPIRED_RETENTION_DAYS");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The triage a dream runs by itself evicts near-copies. It never evicts
+    /// what she said or was told, and a told one is no reason to evict hers.
+    #[test]
+    fn triage_never_evicts_what_she_said_or_was_told() {
+        let p = TriageParams {
+            redundancy: 0.9,
+            min_amplitude: f32::MAX,
+            min_age_hours: 0,
+            include_long_term: true,
+            ..Default::default()
+        };
+        for (label, evicted) in [
+            ("", 1),
+            ("[Provenance: told to me at 2026-12-29 by an AI assistant] ", 0),
+            ("[Provenance: said on air on Kannaka Radio at 2026-12-03] ", 0),
+        ] {
+            let dir = temp_dir("triagetold");
+            let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+            for _ in 0..2 {
+                sys.remember(&format!("{label}the deploy target is oracle-one")).unwrap();
+            }
+            assert_eq!(sys.triage_select(&p).to_forget.len(), evicted, "label {label:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

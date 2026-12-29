@@ -1080,8 +1080,8 @@ impl ChiralMedium {
             let Some(&idx) = self.right.id_to_index.get(id) else {
                 continue;
             };
-            if crate::attribution::is_said(&self.right.metadata[idx].content) {
-                continue; // her own words: gravity leaves them as they are
+            if crate::attribution::keeps_its_words(&self.right.metadata[idx].content) {
+                continue; // her own words, and what she was told: gravity leaves them as they are
             }
             let raw = (phase0 - attractor_phase).abs();
             let dphi = raw.min(two_pi - raw); // circular distance, 0..π
@@ -1246,6 +1246,7 @@ impl ChiralMedium {
                 .filter(|&i| {
                     self.left.energy[i] < analytical_prune_threshold
                         && !self.left.muted.contains(&self.left.metadata[i].id)
+                        && !crate::attribution::keeps_its_words(&self.left.metadata[i].content)
                 })
                 .map(|i| self.left.metadata[i].id)
                 .collect();
@@ -2275,8 +2276,10 @@ mod tests {
         let said_near = cm
             .store("[Provenance: said on air on Kannaka Radio at 2026-12-04] good morning", 0.8, &pipeline)
             .unwrap();
+        let told = cm.store("[Provenance: told to me at 2026-12-29 by an AI assistant] v1", 0.8, &pipeline).unwrap();
         let heard = cm.store("heard: the tile printed", 0.8, &pipeline).unwrap();
         let set = [
+            (told, pi, 0.5f32),
             (a, 0.0f32, 1.0f32),
             (said_air, pi, 0.5),
             (said_pub, pi, 0.5),
@@ -2306,6 +2309,7 @@ mod tests {
         assert_eq!(e(&said_pub), 0.5, "a said-publicly memory keeps its exact energy");
         assert_eq!(e(&said_dm), 0.5, "a said-in-private memory keeps its exact energy");
         assert_eq!(e(&said_near), 0.5, "a said-memory is not raised by gravity either");
+        assert_eq!(e(&told), 0.5, "what she was told keeps its exact energy");
         assert!(e(&heard) < 0.5, "the same position, not said, is still lowered, got {}", e(&heard));
         assert!(e(&a) > 1.0, "other memories are treated as before");
         assert_eq!(touched, 2, "said-memories are not counted as touched");
