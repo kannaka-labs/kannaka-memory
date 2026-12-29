@@ -745,7 +745,12 @@ pub(crate) fn handle_swarm_serve(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(8)
                         .min(100) as usize;
-                    if let (false, Some(reply)) = (query.is_empty(), reply_to) {
+                    if let (Some(id), Some(reply)) = (req.get("open").and_then(|v| v.as_str()), &reply_to) {
+                        // One memory by its id. No recall event and no log line: which id was asked for is not kept.
+                        if let Some(ref rt) = recall_transport {
+                            let _ = rt.reply(reply, _open_reply(sys, &agent_id, id).to_string().as_bytes());
+                        }
+                    } else if let (false, Some(reply)) = (query.is_empty(), reply_to) {
                         let results = _recall_rows(sys, &query, top_k);
                         if let Some(ref rt) = recall_transport {
                             let payload = serde_json::json!({ "from": agent_id, "query": query, "results": results });
@@ -895,6 +900,13 @@ pub(crate) fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The reply to `{"open": "<memory id>"}` on the recall subject. `opened` is null for an id that is unknown, held back or
+/// not an id at all.
+fn _open_reply(sys: &mut kannaka_memory::openclaw::KannakaMemorySystem, agent_id: &str, id: &str) -> serde_json::Value {
+    let opened = uuid::Uuid::parse_str(id.trim()).ok().and_then(|id| kannaka_memory::bus_rows::open_whole(sys, &id));
+    serde_json::json!({ "from": agent_id, "opened": opened })
 }
 
 /// The rows of one `KANNAKA.recall.<agent_id>` reply.
