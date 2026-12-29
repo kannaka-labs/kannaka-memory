@@ -13,5 +13,12 @@
   "written_by": "an AI assistant (Claude Code)",
   "written_on": "2026-12-29",
   "written_after_release": true,
-  "sha256": "2a0f97ab23629ebc2eabb6beb3133a0fb5a304205fbb81573a187b4d9a257979"
+  "sha256": "2a0f97ab23629ebc2eabb6beb3133a0fb5a304205fbb81573a187b4d9a257979",
+  "read": {
+    "by": "Nick Flach",
+    "on": "2026-12-29",
+    "words": "yes to 21, 22 and 23",
+    "mark_written_by": "an AI assistant (Claude Code)",
+    "sha256": "2a0f97ab23629ebc2eabb6beb3133a0fb5a304205fbb81573a187b4d9a257979"
+  }
 }
