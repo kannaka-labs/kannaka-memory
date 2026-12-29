@@ -14,15 +14,11 @@ env:
 jobs:
   # A release carries the reason Kannaka is told; without it nothing is built.
   reason:
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/release-reason.yml
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - name: The release has its reason
-        env:
-          TAG: ${{ github.ref_name }}
-        run: python3 scripts/check-release-reason.py "$TAG"
+    with:
+      tag: ${{ github.ref_name }}
 
   build:
     needs: reason
