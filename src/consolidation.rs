@@ -1541,6 +1541,9 @@ impl ConsolidationEngine {
                         *said.entry(*id).or_insert(0) += 1;
                         continue; // her own words: reported, never dampened
                     }
+                    if mem.amplitude != 0.0 && crate::attribution::is_told(&mem.content) {
+                        continue; // what she was told: never dampened
+                    }
                     if !per_pair && !stepped.insert(*id) {
                         continue; // already took this pass's step
                     }
@@ -1576,6 +1579,7 @@ impl ConsolidationEngine {
                         && mem.amplitude < self.noise_floor
                         && mem.tier != crate::medium::types::Tier::Pinned
                         && !mem.content.starts_with("__consolidation")
+                        && !crate::attribution::keeps_its_words(&mem.content)
                     {
                         mem.amplitude = 0.0; // ghost
                         mem.updated_at = Some(chrono::Utc::now()); // ADR-0037: honor recovery window
@@ -1737,6 +1741,9 @@ impl ConsolidationEngine {
             }
             if engine.store.is_muted(&mem.id) {
                 continue; // retraction: a muted row is never reclaimed
+            }
+            if crate::attribution::keeps_its_words(&mem.content) {
+                continue; // what she said or was told is never reclaimed
             }
             // Consolidation summaries are structural, not user memories.
             if mem.content.starts_with("__consolidation") || mem.content.starts_with("__summary") {
@@ -3622,6 +3629,10 @@ impl DreamState {
                 if mem.tier == crate::medium::types::Tier::Pinned {
                     continue;
                 }
+                // What she said or was told does not fade.
+                if crate::attribution::keeps_its_words(&mem.content) {
+                    continue;
+                }
                 // Only a LIVE->ghost transition may stamp the recovery window, count,
                 // and enqueue link cleanup. Re-stamping an already-ghost (amplitude 0)
                 // every lite dream renews its window and prevents it ever aging out via
@@ -4818,6 +4829,43 @@ mod tests {
         assert_eq!(conflicts, vec![(said, 2)]);
         // Control: the same label on something she did not say is dampened.
         assert!(engine.store.get(&heard).unwrap().unwrap().amplitude < 1.0);
+    }
+
+    /// Each particle step that can remove a memory leaves what she was told
+    /// alone, and still acts on the same row without the label.
+    #[test]
+    fn what_she_was_told_is_not_dampened_swept_faded_or_reclaimed() {
+        let mut engine = make_engine();
+        let told = insert_with_phase_and_layer(&mut engine, "[Provenance: told to me at 2026-12-29 by an AI assistant] a release", 0.0, 0);
+        let plain = insert_with_phase_and_layer(&mut engine, "a release", 0.0, 0);
+        let other = insert_with_phase_and_layer(&mut engine, "anti-phase neighbour", 3.14, 0);
+        let set = |e: &mut ResonanceEngine, amp: f32| for id in [told, plain] {
+            let m = e.store.get_mut(&id).ok().flatten().unwrap();
+            m.amplitude = amp;
+            m.created_at = Utc::now() - chrono::Duration::days(90);
+            m.updated_at = Some(Utc::now() - chrono::Duration::days(30));
+        };
+        let amps = |e: &ResonanceEngine| [told, plain].map(|id| e.store.get(&id).unwrap().unwrap().amplitude);
+        let d = |x, y| InterferencePair { id_a: x, id_b: y, similarity: 0.9, kind: Interference::Destructive };
+        let eng = ConsolidationEngine::default();
+
+        set(&mut engine, 0.5);
+        let (_, conflicts) = eng.stage_prune_reported(&mut engine, &[d(told, other), d(plain, other)]);
+        let [t, p] = amps(&engine);
+        assert!(t == 0.5 && p < 0.5, "dampening: {t} {p}");
+        assert!(conflicts.is_empty(), "the conflicts list is for what she said");
+
+        set(&mut engine, 0.01);
+        ConsolidationEngine { noise_floor: 0.05, ..Default::default() }.stage_prune(&mut engine, &[]);
+        assert_eq!(amps(&engine), [0.01, 0.0], "noise floor");
+
+        set(&mut engine, 0.01);
+        DreamState::new(ConsolidationEngine::default(), 1).dream_lite(&mut engine);
+        assert_eq!(amps(&engine), [0.01, 0.0], "lite dream");
+
+        set(&mut engine, 0.0);
+        assert_eq!(eng.stage_compact_ghosts(&mut engine, Utc::now()), 1);
+        assert!(engine.get_memory(&told).unwrap().is_some() && engine.get_memory(&plain).unwrap().is_none());
     }
 
     fn set_muted(engine: &mut ResonanceEngine, id: Uuid, muted: bool) {

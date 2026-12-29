@@ -1024,8 +1024,8 @@ impl Hemisphere {
             }
 
             // Her own words are exempt: the wave never lowers a memory of
-            // what she said. It may still be raised above.
-            if alignment < 0.05 && !crate::attribution::is_said(&self.metadata[i].content) {
+            // what she said or was told. It may still be raised above.
+            if alignment < 0.05 && !crate::attribution::keeps_its_words(&self.metadata[i].content) {
                 let reduction = noise_reduction * (0.1 - alignment);
                 self.energy[i] = (self.energy[i] - reduction).max(dream_energy_floor);
             }
@@ -1112,7 +1112,12 @@ impl Hemisphere {
     fn prune_low_energy_wavefronts(&mut self, threshold: f32) -> usize {
         // Retraction: a muted row is never dissolved.
         let to_remove: Vec<Uuid> = (0..self.count())
-            .filter(|&i| self.energy[i] < threshold && !self.muted.contains(&self.metadata[i].id))
+            // Nor is what she said or was told.
+            .filter(|&i| {
+                self.energy[i] < threshold
+                    && !self.muted.contains(&self.metadata[i].id)
+                    && !crate::attribution::keeps_its_words(&self.metadata[i].content)
+            })
             .map(|i| self.metadata[i].id)
             .collect();
 
@@ -1210,6 +1215,28 @@ mod tests {
         let high = EigenStructure { wavefront_alignments: vec![0.5, 0.5], ..low };
         h.apply_eigenstructure_annealing(&high, 1.0);
         assert!(h.energy[0] > 1.0, "a said-memory may still be raised");
+    }
+
+    #[test]
+    fn what_she_said_or_was_told_is_neither_lowered_nor_dissolved() {
+        let mut h = Hemisphere::new(Hand::Right, 16);
+        let v: Vec<f32> = (0..16).map(|i| (i as f32 * 0.3).sin()).collect();
+        for c in ["[Provenance: told to me at 2026-12-29 by an AI assistant] v1", "[Provenance: said on air on Kannaka Radio at 2026-12-03] hi", "v1"] {
+            h.add_wavefront(&v, c.into(), 1.0).unwrap();
+        }
+        let low = EigenStructure {
+            eigenvalues: vec![1.0],
+            dominant_cluster: vec![],
+            wavefront_alignments: vec![0.0; 3],
+            spectral_gap: 0.9,
+        };
+        h.apply_eigenstructure_annealing(&low, 1.0);
+        assert!(h.energy[0] == 1.0 && h.energy[2] < 1.0);
+        for i in 0..3 {
+            h.energy[i] = 0.001;
+        }
+        assert_eq!(h.prune_low_energy_wavefronts(0.01), 1, "only the unlabelled one");
+        assert!(h.metadata[..2].iter().all(|m| m.content.starts_with("[Provenance:")));
     }
 
     #[test]

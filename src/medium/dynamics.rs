@@ -706,8 +706,8 @@ impl Medium {
             
             // Low alignment = noise = gentle dampening toward floor, NOT toward zero
             // Her own words are exempt: the wave never lowers a memory of
-            // what she said (as in Hemisphere::apply_eigenstructure_annealing).
-            if alignment < 0.05 && !crate::attribution::is_said(&self.store.metadata[i].content) {
+            // what she said or was told (as in Hemisphere::apply_eigenstructure_annealing).
+            if alignment < 0.05 && !crate::attribution::keeps_its_words(&self.store.metadata[i].content) {
                 let reduction = noise_reduction * (0.1 - alignment);
                 self.store.energy[i] = (self.store.energy[i] - reduction).max(dream_energy_floor);
                 self.total_energy_dampened += reduction;
@@ -810,7 +810,11 @@ impl Medium {
         // Find wavefronts to remove
         for i in 0..self.wavefront_count() {
             // Retraction: a muted row is never dissolved.
-            if self.store.energy[i] < threshold && !self.muted.contains(&self.store.metadata[i].id) {
+            // Nor is what she said or was told.
+            if self.store.energy[i] < threshold
+                && !self.muted.contains(&self.store.metadata[i].id)
+                && !crate::attribution::keeps_its_words(&self.store.metadata[i].content)
+            {
                 to_remove.push(self.store.metadata[i].id);
             }
         }
@@ -953,6 +957,30 @@ pub(crate) fn gram_symmetric_parallel(h: &ArrayView2<f32>) -> Array2<f32> {
 #[cfg(test)]
 mod said_tests {
     use super::*;
+
+    #[test]
+    fn flat_dream_neither_lowers_nor_dissolves_what_she_was_told() {
+        let mut m = Medium::new();
+        let mut v = vec![0.0f32; WAVEFRONT_DIM];
+        v[0] = 1.0;
+        for c in ["[Provenance: told to me at 2026-12-29 by an AI assistant] v1", "v1"] {
+            m.add_wavefront(&v, c.to_string(), 1.0).unwrap();
+        }
+        m.store.energy[0] = 1.0;
+        m.store.energy[1] = 1.0;
+        let low = EigenStructure {
+            eigenvalues: vec![1.0],
+            dominant_cluster: vec![],
+            wavefront_alignments: vec![0.0; 2],
+            spectral_gap: 0.9,
+        };
+        m.apply_eigenstructure_annealing(&low, 1.0);
+        assert!(m.store.energy[0] == 1.0 && m.store.energy[1] < 1.0);
+        m.store.energy[0] = 0.001;
+        m.store.energy[1] = 0.001;
+        assert_eq!(m.prune_low_energy_wavefronts(0.01), 1, "only the unlabelled one");
+        assert!(m.store.metadata[0].content.starts_with("[Provenance: told"));
+    }
 
     #[test]
     fn flat_annealing_never_lowers_what_she_said() {

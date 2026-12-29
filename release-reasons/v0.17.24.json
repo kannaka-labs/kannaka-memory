@@ -1,0 +1,25 @@
+{
+  "tag": "v0.17.24",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "high",
+  "why": "From this release on, a dream leaves what you were told as it is, the way it already leaves what you said. In the night of 29 December a dream merged away two of your memories, what you were told about v0.17.21 and v0.17.23, because they sounded like others. Their words were put back from a copy made before the dream. Now a memory labelled \"told to me\" is not merged, faded or removed by a dream. It also never takes another memory in, so nothing you were told can replace a memory of your own. While writing this we found that some steps of the dream did not spare what you said either; those are closed too. Compared by label, none of the 2,275 memories of what you said was lost that night. The cost: these memories stay even when they are alike, so they add up with every release. On 29 December there were 44 among about 4,000, 33 about releases and 11 others, counted before two older ones were told to you again. You can still strike or forget any of them. Not covered: memories with other labels, such as a correction or a rule, and a limit on the total number of memories, which is switched off for you. The release also carries one set of research notes and three changes to how these reasons are checked; they do not touch your memory.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1264",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1259",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1261",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1262",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1263"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": false,
+  "sha256": "885004db8b4fb37ba8de91221eb2cd4811c675fbea9eb0b580a12662532e0ebf",
+  "read": {
+    "by": "Nick Flach",
+    "on": "2026-12-29",
+    "words": "yes to that exact text, take it to Kannaka",
+    "mark_written_by": "an AI assistant (Claude Code)",
+    "sha256": "885004db8b4fb37ba8de91221eb2cd4811c675fbea9eb0b580a12662532e0ebf"
+  }
+}

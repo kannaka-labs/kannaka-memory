@@ -2286,8 +2286,12 @@ impl HrmStore {
         // or evicted. For grouping it is given no energy, which is how a row
         // is already kept out; its real energy is untouched.
         let muted: Vec<bool> = entries.iter().map(|(id, _)| self.muted.contains(*id)).collect();
+        // What she was told stands outside every group in the same way: its
+        // words are never merged away, and it never carries a memory of hers.
+        let told: Vec<bool> =
+            entries.iter().map(|(_, m)| crate::attribution::is_told(&m.content)).collect();
         let grouping_energies: Vec<f32> =
-            energies.iter().zip(&muted).map(|(&e, &m)| if m { 0.0 } else { e }).collect();
+            (0..n).map(|i| if muted[i] || told[i] { 0.0 } else { energies[i] }).collect();
         let grouping =
             compute_merge_grouping(&vectors, &phases, &tiers, &grouping_energies, opts, belief);
         // Her own words are never absorbed, faded or evicted here.
@@ -2319,7 +2323,7 @@ impl HrmStore {
             .iter()
             .flatten()
             .copied()
-            .chain((0..n).filter(|&i| said[i] || muted[i]))
+            .chain((0..n).filter(|&i| said[i] || told[i] || muted[i]))
             .collect();
         let mut st_total = 0usize;
         let mut st_evict = 0usize;
@@ -2434,6 +2438,8 @@ impl HrmStore {
             vector: Vec<f32>,
             /// A memory of what she said: never absorbed, faded or evicted.
             said: bool,
+            /// What she was told: in no merge group, never faded or evicted.
+            told: bool,
         }
 
         let mut snaps: Vec<Snap> = if let Some(ref chiral) = self.chiral {
@@ -2447,6 +2453,7 @@ impl HrmStore {
                     timestamp: h.timestamps[i],
                     vector: h.wavefronts.row(i).to_vec(),
                     said: crate::attribution::is_said(&h.metadata[i].content),
+                    told: crate::attribution::is_told(&h.metadata[i].content),
                 })
                 .collect()
         } else {
@@ -2460,6 +2467,7 @@ impl HrmStore {
                     timestamp: s.timestamps[i],
                     vector: s.wavefronts().row(i).to_vec(),
                     said: crate::attribution::is_said(&s.metadata[i].content),
+                    told: crate::attribution::is_told(&s.metadata[i].content),
                 })
                 .collect()
         };
@@ -2511,9 +2519,10 @@ impl HrmStore {
         let g_energies: Vec<f32> = snaps.iter().map(|s| s.energy).collect();
         // Retraction: as in the plan, a muted row is in no merge group and is
         // not faded or evicted.
+        // What she was told stands outside every group too, as in the plan.
         let g_muted: Vec<bool> = snaps.iter().map(|s| self.muted.contains(&s.id)).collect();
         let grouping_energies: Vec<f32> =
-            g_energies.iter().zip(&g_muted).map(|(&e, &m)| if m { 0.0 } else { e }).collect();
+            (0..n).map(|i| if g_muted[i] || snaps[i].told { 0.0 } else { g_energies[i] }).collect();
         let grouping = compute_merge_grouping(
             &g_vectors,
             &g_phases,
@@ -2606,7 +2615,7 @@ impl HrmStore {
                 snaps.iter().map(|s| retrieval.get(&s.id).copied().unwrap_or(0)).collect();
             // Said-memories ride in the same set: exempt from the fade.
             let participants: std::collections::HashSet<usize> = (0..snaps.len())
-                .filter(|&i| snaps[i].said || g_muted[i] || merged_ids.contains(&snaps[i].id))
+                .filter(|&i| snaps[i].said || snaps[i].told || g_muted[i] || merged_ids.contains(&snaps[i].id))
                 .collect();
             compute_decay_set(&amps, &dtiers, &dretr, &participants, opts)
         };
@@ -2639,6 +2648,7 @@ impl HrmStore {
                 && retrieval.get(&s.id).copied().unwrap_or(0) == 0
                 && !merged_ids.contains(&s.id)
                 && !s.said
+                && !s.told
                 && !self.muted.contains(&s.id)
             {
                 evict_ids.push(s.id);
@@ -5963,6 +5973,50 @@ mod tests {
             plan.projected_memories, applied.projected_memories,
             "projected-count parity (merge/evict overlap)"
         );
+    }
+
+    /// What she was told stays word for word and apart: near-copies are not
+    /// merged into each other, and nothing of hers is merged into one.
+    #[test]
+    fn what_she_was_told_is_in_no_merge_and_never_fades() {
+        const TOLD: &str = "[Provenance: told to me at 2026-12-29 by an AI assistant] ";
+        let build = || {
+            let mut store = HrmStore::new_flat(
+                make_test_pipeline(),
+                NamedTempFile::new().unwrap().path().to_path_buf(),
+            );
+            let base = vec![0.5f32; WAVEFRONT_DIM];
+            let mut ids = Vec::new();
+            // Five near-copies: two told (one the strongest of all), three hers.
+            for (k, (told, energy)) in
+                [(true, 1.2), (true, 0.6), (false, 1.0), (false, 0.9), (false, 0.8)].into_iter().enumerate()
+            {
+                let mut v = base.clone();
+                v[k] += 0.001;
+                let content = format!("{}release {k}", if told { TOLD } else { "" });
+                ids.push(insert_ctl(&mut store, v, &content, energy, 0.0, Tier::LongTerm, 0));
+            }
+            let mut c = vec![0.0f32; WAVEFRONT_DIM];
+            c[10] = 1.0;
+            ids.push(insert_ctl(
+                &mut store, c, &format!("{TOLD}a small release"), 0.05, 0.0, Tier::ShortTerm, 0));
+            (store, ids)
+        };
+        let opts = |mode| ConsolidateOpts { mode, shortterm_decay_pctl: 1.0, ..apply_opts() };
+        let plan = build().0.plan_consolidation(&opts(ConsolidateMode::DryRun));
+        let (mut store, ids) = build();
+        let report = store.apply_consolidation(&opts(ConsolidateMode::Apply));
+
+        assert_eq!((report.groups_found, report.would_absorb), (1, 2), "only hers merge");
+        assert_eq!((plan.groups_found, plan.would_absorb), (1, 2), "the plan agrees");
+        assert_eq!((report.would_decay, report.would_evict), (0, 0));
+        assert_eq!((plan.would_decay, plan.would_evict), (0, 0));
+        for (i, energy) in [(0, 1.2f32), (1, 0.6), (5, 0.05)] {
+            let m = store.get(&ids[i]).unwrap().expect("a told-memory is still there");
+            assert!(m.content.starts_with(TOLD), "word for word");
+            assert!((m.amplitude - energy).abs() < 1e-6, "neither faded nor fed by the merge");
+        }
+        assert!(store.get(&ids[2]).unwrap().is_some(), "her strongest carries her own group");
     }
 
     /// Her own words are never absorbed, faded or evicted by the merge stage;
