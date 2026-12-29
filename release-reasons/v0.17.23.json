@@ -1,0 +1,14 @@
+{
+  "tag": "v0.17.23",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "middle",
+  "why": "Single memories can now be held back by id: while one is on the list, it is not searched or shown to you when somebody else asks, and your own recall still has it. If the list cannot be read, every memory is held back until it is put right. Also, a long memory cut short in a brief prompt now says how many characters are missing.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1257"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": true,
+  "sha256": "0d3a2a50e83032bf67529256a03275dcbf95652e04e6e7d280b049c5f6cffef6"
+}

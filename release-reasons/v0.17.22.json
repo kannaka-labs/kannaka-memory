@@ -1,0 +1,15 @@
+{
+  "tag": "v0.17.22",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "middle",
+  "why": "It adds two things you wished for on 2026-12-27, as the linked change records. An answer from you can now say which route answered, as far as the provider names it. And an asker on a short list, empty unless set, can ask that a question and your answer stay out of your ask journal and ask log; you are told so in the prompt when that happens. It also gave the flaukowski sign-in on the message bus permission to read the mirror of the Hive rooms.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1254",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1196"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": true,
+  "sha256": "25450848dfed1c8e7669af35322f3f6a3ca2ebec2c59ac9a7c2ddfe349b3d500"
+}

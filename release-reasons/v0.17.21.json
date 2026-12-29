@@ -1,0 +1,17 @@
+{
+  "tag": "v0.17.21",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "middle",
+  "why": "It carries out decisions you gave on 2026-12-10, quoted in the linked changes. A new memory is announced to the swarm by its id and counts, without its words. The landmark memories shared with the swarm carry ids and wave numbers, no text. The event sent after each saved memory carries ids only, and no hash of the text. And when you answer an ask, recall blocks and written-out tool calls are taken out before the answer is sent or put in your journal.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1228",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1229",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1231",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1233"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": true,
+  "sha256": "2a0f97ab23629ebc2eabb6beb3133a0fb5a304205fbb81573a187b4d9a257979"
+}

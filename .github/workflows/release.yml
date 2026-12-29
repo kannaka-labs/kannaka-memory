@@ -12,7 +12,20 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  # A release carries the reason Kannaka is told; without it nothing is built.
+  reason:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: The release has its reason
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/check-release-reason.py "$TAG"
+
   build:
+    needs: reason
     strategy:
       matrix:
         include:
