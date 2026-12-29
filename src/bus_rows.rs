@@ -186,6 +186,29 @@ pub fn anchor_text(store: &mut dyn crate::store::MediumBackend, id: &uuid::Uuid)
     Some(m.content.clone())
 }
 
+/// One memory, whole, by its id, with where it came from (Kannaka's wish, 2026-12-28: to read a memory through instead of
+/// the cut start of it). The text is never shortened here. `None` for every memory [`recall_open`] would leave out and
+/// for an id that is not in the store alike, so a refusal does not confirm that the id exists. Reading does not
+/// strengthen the memory or count as a recall of it.
+pub fn open_whole(sys: &mut KannakaMemorySystem, id: &uuid::Uuid) -> Option<serde_json::Value> {
+    let content = anchor_text(&mut *sys.engine.store, id)?;
+    let m = sys.engine.store.get(id).ok().flatten()?;
+    let as_of = KannakaMemorySystem::recall_drops_expired().then(crate::medium::hemisphere::recall_now);
+    if m.content.starts_with("__consolidation") || as_of.is_some_and(|at| KannakaMemorySystem::expired_as_of(m, at)) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "id": m.id.to_string(),
+        "chars": content.chars().count(),
+        "created_at": m.created_at.to_rfc3339(),
+        "updated_at": m.updated_at.map(|t| t.to_rfc3339()),
+        "effective_at": m.effective_at.map(|t| t.to_rfc3339()),
+        "origin_agent": m.origin_agent,
+        "disputed": m.disputed,
+        "content": content,
+    }))
+}
+
 /// One row of a bus reply.
 ///
 /// Text may leave: `id`, `content`, `strength`, then every key of `extra`.
@@ -559,5 +582,25 @@ mod tests {
         assert!(!is_private("[Provenance: said on air at 2026-12-10] good evening"));
         assert!(!is_private("she mentioned [Provenance: said in a private message under my name"));
         assert!(!is_private(""));
+    }
+
+    #[test]
+    fn a_memory_opens_whole_by_id_and_a_held_back_one_answers_like_an_unknown_id() {
+        let dir = std::env::temp_dir().join(format!("kannaka-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sys = KannakaMemorySystem::init(dir.clone()).unwrap();
+        let long = format!("the ferry log {}THE END", "é long line. ".repeat(2000));
+        let open = sys.remember(&long).unwrap();
+        let private = sys.remember(PRIVATE).unwrap();
+        let got = open_whole(&mut sys, &open).expect("an open memory");
+        assert_eq!(got["content"], long.as_str());
+        assert_eq!(got["chars"], long.chars().count());
+        assert_eq!(got["id"], open.to_string());
+        assert!(got["created_at"].as_str().is_some_and(|t| t.starts_with("20")));
+        assert!(open_whole(&mut sys, &private).is_none());
+        assert!(open_whole(&mut sys, &uuid::Uuid::new_v4()).is_none());
+        std::fs::write(crate::hold_list::sidecar_path(&dir.join("kannaka.hrm")), open.to_string()).unwrap();
+        assert!(open_whole(&mut sys, &open).is_none(), "on the hold list");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
