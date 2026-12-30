@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.17.26] — 2026-12-30
+
+### Text can be given on standard input instead of the command line (#1269)
+
+Text given as an argument can be read in the process list by other accounts on the host for as long as the program runs. With `--stdin` it is read from the pipe: `remember`, `recall`, `ask`, `search`, `research`, `neighbors`, `dispatch`, `inbox send` and `orchestrate run`. `ask --stdin-json` takes the question and the words to search with separately.
+
+- The argument form still works, so a caller is covered only once it uses `--stdin`.
+- `kannaka --stdin <command>` is refused by an older program without running anything.
+- Empty input, invalid UTF-8 or text from two places: exit 2, nothing done, and the message does not repeat the text.
+- Not covered: `link ask`, `compute wake`, slash commands and skill examples that put text in a shell command, inbox handlers that start a program with `{{args.…}}`, and what Kannaktopus passes to other programs.
+
+This version also carries the serve changes below, prepared as 0.17.25 (#1266).
+
 ## [0.17.25] — 2026-12-29
 
 ### A named asker can have its own hourly limit (#1266)

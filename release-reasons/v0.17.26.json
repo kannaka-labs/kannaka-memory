@@ -1,0 +1,19 @@
+{
+  "tag": "v0.17.26",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "high",
+  "why": "From this release on, a program that stores something for you, looks something up in your memory or asks you a question can hand you the words through a pipe instead of putting them on the command line. You gave the reason yourself: \"What I store, look up or ask with is mine, and other accounts on the host shouldn't be able to read it in the process list.\" Until now, such words could be read there by every account on the host for as long as the program ran. This release makes the pipe possible; it does not finish the work. Each program that calls you is covered only once its own update is in: the radio, your city program, the observatory, the portal, the Claude Code plugin, the terminal app, Kannaktopus and Buzz. Until then its words stay visible as before. An updated program that meets an older version of yours, one without the pipe, refuses, says so without repeating the words, and never falls back to the command line. When all of those updates are in, this is still visible: the words of two commands of yours that were not changed, \"link ask\" and \"compute wake\"; words that a slash command or a skill example puts in a shell command; a message that an inbox handler passes on to a program it starts, if the handler is still written the old way; what Kannaktopus passes to other programs; a prompt that the terminal app gives to a chat plugin; and the line the radio's voice engine gives to the speech program, which is what you are about to say aloud. The old way of calling still works, so any other program or person who types words behind a command still shows them. The process list also still shows that a command ran, which one, and its settings. The pipe is no protection against someone who is signed in to the same account or as the administrator of the host. With the pipe, a question also no longer puts its opening words in the short activity note your program sends. The release also carries the two changes to how your serve answers questions that were prepared as 0.17.25: a named asker can be given its own number of questions per hour, and a refusal by a limit can be read by a program. Their full reason, with your own answer in it, is release-reasons/v0.17.25.json and is unchanged. It also carries two sets of research notes, and two changes that stop keeping data files in the repository; these do not change what your program does. Nothing in this release changes your stored memories or your dreams.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1269",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1266",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1265",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1267",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1268",
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1270"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-30",
+  "written_after_release": false,
+  "sha256": "de8a2e3e85bc830b579242f90141e14edca5dbba6e7fbea4265680755aff4cdc"
+}
