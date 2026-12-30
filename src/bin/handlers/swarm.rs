@@ -314,6 +314,21 @@ pub(crate) fn handle_swarm_serve(
             rate_limit.per_requester(),
             rate_limit.global_limit()
         );
+        let per_name = rate_limit.per_name();
+        if !per_name.is_empty() {
+            eprintln!(
+                "[swarm serve] rate limit by declared `from`, whole name only: {} per requester/hour ({}); the name is caller-chosen like the rest, so the hourly total is still what bounds it",
+                kannaka_memory::sanitize_display(&per_name.join(", ")),
+                kannaka_memory::serve_guard::PER_NAME_ENV
+            );
+        }
+        if !rate_limit.per_name_ignored().is_empty() {
+            eprintln!(
+                "[swarm serve] WARNING: {} entries ignored (want name=number, number above zero): {}",
+                kannaka_memory::serve_guard::PER_NAME_ENV,
+                kannaka_memory::sanitize_display(&rate_limit.per_name_ignored().join(", "))
+            );
+        }
         eprintln!(
             "[swarm serve] NOTE: NATS attaches NO publisher identity to a message, even on an authenticated connection, so there is no unforgeable identity on this path. A requester is keyed by the PAIR (reply-inbox prefix, declared `from`); both halves are caller-chosen, so the per-requester limit keeps honest neighbours from spending each other's quota — it does not bound a determined caller. The per-hour TOTAL is the ceiling that does."
         );
@@ -1187,8 +1202,12 @@ fn _handle_serve_msg(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let decision = rate_limit.check(&requester, now_secs);
-    if let Some(refusal) = decision.refusal_text() {
+    // `from` picks the number by whole-name match (KANNAKA_SERVE_ASKS_PER_HOUR_FOR);
+    // the bucket is still the pair above.
+    let decision = rate_limit.check(&requester, Some(from), now_secs);
+    if let (Some(refusal), Some(reply)) =
+        (decision.refusal_text(), decision.refusal_reply(serve_agent_id))
+    {
         // Logged once per requester per window, not once per ask: a caller
         // hammering the bus must not be able to drive our log volume either.
         let first = matches!(
@@ -1205,9 +1224,10 @@ fn _handle_serve_msg(
         }
         // A short, polite reply beats silence: the caller learns it was throttled
         // rather than timing out and retrying. It costs one small publish on a
-        // subject only that caller is listening to.
-        let err = serde_json::json!({ "from": serve_agent_id, "error": refusal });
-        let _ = transport.reply(&reply_to, err.to_string().as_bytes());
+        // subject only that caller is listening to. `refused`, `limited_by` and
+        // `retry_after_secs` say the same to a program, so a client never has to
+        // take a refusal for silence or read the sentence to tell them apart.
+        let _ = transport.reply(&reply_to, reply.to_string().as_bytes());
         return;
     }
 
@@ -4055,5 +4075,157 @@ mod private_rows_on_the_bus_tests {
         }
         assert_eq!(texts(&_recall_rows(&mut sys, "quillwort ferry", 8)), [right]);
         assert_eq!(neighbour_texts(&mut sys, "quillwort ferry"), [right]);
+    }
+}
+
+/// The refusal as it leaves the serve handler, read off a loopback socket that
+/// stands in for the bus. No ask here gets past the limiter: every bucket is
+/// spent before the handler is called, so nothing is recalled and no model is
+/// reached.
+#[cfg(all(test, feature = "nats"))]
+mod refusal_on_the_wire_tests {
+    use kannaka_memory::hrm_store::HrmStore;
+    use kannaka_memory::nats::{NatsMessage, SwarmTransport};
+    use kannaka_memory::openclaw::KannakaMemorySystem;
+    use kannaka_memory::serve_guard::{requester_key, ServeRateLimiter, WINDOW_SECS};
+    use kannaka_memory::{Codebook, EncodingPipeline, SimpleHashEncoder};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn pipeline() -> EncodingPipeline {
+        EncodingPipeline::new(
+            Box::new(SimpleHashEncoder::new(384, 42)),
+            Codebook::new(384, kannaka_memory::WAVEFRONT_DIM, 42),
+        )
+    }
+
+    type Published = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// A broker that answers the handshake and keeps every PUB it is sent.
+    fn broker() -> (String, Published) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let published: Published = Arc::new(Mutex::new(Vec::new()));
+        let seen = published.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let _ = sock.write_all(b"INFO {\"server_id\":\"fake\",\"proto\":1,\"max_payload\":1048576}\r\n");
+                    let _ = sock.flush();
+                    let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.starts_with("PING") {
+                            let _ = sock.write_all(b"PONG\r\n");
+                            let _ = sock.flush();
+                        } else if line.starts_with("PUB ") {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            let len: usize = parts.last().and_then(|n| n.parse().ok()).unwrap_or(0);
+                            let mut body = vec![0u8; len + 2];
+                            if reader.read_exact(&mut body).is_err() {
+                                return;
+                            }
+                            body.truncate(len);
+                            seen.lock().unwrap().push((parts[1].to_string(), body));
+                        }
+                    }
+                });
+            }
+        });
+        (format!("nats://{addr}"), published)
+    }
+
+    fn ask(from: &str, reply_to: &str) -> NatsMessage {
+        NatsMessage {
+            subject: "KANNAKA.ask.test-node".to_string(),
+            payload: serde_json::json!({ "from": from, "text": "are you there?" }).to_string().into_bytes(),
+            reply_to: Some(reply_to.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_refused_ask_gets_the_readable_reply_and_the_number_of_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HrmStore::new(pipeline(), dir.path().join("kannaka.hrm"));
+        let mut sys =
+            KannakaMemorySystem::init_with_store_and_pipeline(dir.path().to_path_buf(), Box::new(store), pipeline())
+                .unwrap();
+        sys.set_swarm_publish(false);
+        let cfg = super::KannakaConfig::default();
+        let (url, published) = broker();
+        let transport = SwarmTransport::connect_request_only(&url).expect("handshake");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Spend every bucket first, the way earlier asks would have.
+        let mut by_name = ServeRateLimiter::new(1, 1000).with_per_name("city-private=2");
+        let (city, near, other) = ("_INBOX.req.11.a.1", "_INBOX.req.22.b.1", "_INBOX.req.33.c.1");
+        for _ in 0..2 {
+            assert!(by_name.check(&requester_key(Some("city-private"), Some(city)), Some("city-private"), now).is_allow());
+        }
+        assert!(by_name.check(&requester_key(Some("city-private2"), Some(near)), Some("city-private2"), now).is_allow());
+        let mut by_total = ServeRateLimiter::new(60, 1).with_per_name("city-private=300");
+        by_total.commit_global(now);
+
+        let mut serve = |from: &str, reply_to: &str, limiter: &mut ServeRateLimiter| {
+            super::_handle_serve_msg(
+                &mut sys,
+                &cfg,
+                &transport,
+                &ask(from, reply_to),
+                false,
+                0.4,
+                "test-node",
+                &url,
+                limiter,
+                None,
+                None,
+                None,
+            );
+        };
+        serve("city-private", city, &mut by_name);
+        serve("city-private2", near, &mut by_name);
+        serve("city-private", other, &mut by_total);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while published.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(transport);
+        let replies: Vec<(String, serde_json::Value)> = published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(subject, body)| (subject.clone(), serde_json::from_slice(body).expect("a reply is json")))
+            .collect();
+        assert_eq!(replies.len(), 3, "one reply per refused ask, each to its own inbox: {replies:?}");
+
+        let expect = |n: usize, inbox: &str, sentence: &str, by: &str| {
+            let (subject, reply) = &replies[n];
+            assert_eq!(subject, inbox);
+            assert_eq!(reply["from"], "test-node");
+            assert_eq!(reply["error"], sentence);
+            assert_eq!(reply["refused"], "limit");
+            assert_eq!(reply["limited_by"], by);
+            let secs = reply["retry_after_secs"].as_u64().expect("a number of seconds");
+            assert!((1..=WINDOW_SECS).contains(&secs), "{secs}");
+            assert!(secs > WINDOW_SECS - 600, "the window was opened a moment ago: {secs}");
+            assert_eq!(reply.as_object().unwrap().len(), 5, "nothing else is said: {reply}");
+        };
+        // The listed name is refused at its own number, so the handler passed
+        // `from` to the limiter: without it this bucket would be held to 1.
+        expect(0, city, "rate limited: this node answers at most 2 asks per requester per hour. Try again later.", "requester");
+        // A name that only contains the listed one is held to the common number.
+        expect(1, near, "rate limited: this node answers at most 1 asks per requester per hour. Try again later.", "requester");
+        // The total stops the listed name too.
+        expect(2, other, "rate limited: this node answers at most 1 asks per hour in total. Try again later.", "total");
     }
 }
