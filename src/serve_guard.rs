@@ -547,11 +547,15 @@ pub enum RateDecision {
         /// `true` only, so a caller hammering the bus produces one line an
         /// hour, not one line an ask.
         first_in_window: bool,
+        /// Seconds until this requester's window ends, 1 to [`WINDOW_SECS`].
+        retry_after_secs: u64,
     },
     /// The node is over its hourly ceiling across all requesters.
     Global {
         limit: u32,
         first_in_window: bool,
+        /// Seconds until the node's window ends, 1 to [`WINDOW_SECS`].
+        retry_after_secs: u64,
     },
 }
 
@@ -572,6 +576,40 @@ impl RateDecision {
                 "rate limited: this node answers at most {limit} asks per hour in total. Try again later."
             )),
         }
+    }
+
+    /// Which limit refused the ask: `"requester"` or `"total"`.
+    pub fn limited_by(&self) -> Option<&'static str> {
+        match self {
+            RateDecision::Allow => None,
+            RateDecision::Requester { .. } => Some("requester"),
+            RateDecision::Global { .. } => Some("total"),
+        }
+    }
+
+    /// Seconds left in the window that refused the ask.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            RateDecision::Allow => None,
+            RateDecision::Requester { retry_after_secs, .. }
+            | RateDecision::Global { retry_after_secs, .. } => Some(*retry_after_secs),
+        }
+    }
+
+    /// The whole reply a refused asker gets, `node` being this node's id.
+    ///
+    /// `error` is the sentence of [`refusal_text`](Self::refusal_text),
+    /// unchanged, because clients match it. The other three fields are for a
+    /// program: `refused` is always `"limit"`, so a client can tell a refusal
+    /// from an answer and from silence without reading the sentence.
+    pub fn refusal_reply(&self, node: &str) -> Option<Value> {
+        Some(serde_json::json!({
+            "from": node,
+            "error": self.refusal_text()?,
+            "refused": "limit",
+            "limited_by": self.limited_by()?,
+            "retry_after_secs": self.retry_after_secs()?,
+        }))
     }
 }
 
@@ -597,6 +635,12 @@ impl Bucket {
         }
     }
 
+    /// Seconds until this window ends. Call it after [`roll`](Self::roll), so
+    /// the result is 1 to [`WINDOW_SECS`].
+    fn secs_left(&self, now: u64) -> u64 {
+        WINDOW_SECS.saturating_sub(now.saturating_sub(self.window_start)).max(1)
+    }
+
     /// Record a refusal; returns true the first time in this window.
     fn mark_refused(&mut self) -> bool {
         let first = !self.refusal_logged;
@@ -613,6 +657,11 @@ impl Bucket {
 #[derive(Debug)]
 pub struct ServeRateLimiter {
     per_requester: u32,
+    /// Hourly limits for declared `from` names that differ from
+    /// `per_requester`. See [`PER_NAME_ENV`].
+    per_name: HashMap<String, u32>,
+    /// Entries of [`PER_NAME_ENV`] that were not understood and so not used.
+    per_name_ignored: Vec<String>,
     global_limit: u32,
     requesters: HashMap<String, Bucket>,
     global: Bucket,
@@ -622,10 +671,20 @@ impl ServeRateLimiter {
     pub fn new(per_requester: u32, global_limit: u32) -> Self {
         Self {
             per_requester,
+            per_name: HashMap::new(),
+            per_name_ignored: Vec::new(),
             global_limit,
             requesters: HashMap::new(),
             global: Bucket::new(0),
         }
+    }
+
+    /// The same limiter with the per-name limits of a [`PER_NAME_ENV`] value.
+    pub fn with_per_name(mut self, value: &str) -> Self {
+        let (limits, ignored) = per_name_limits(value);
+        self.per_name = limits;
+        self.per_name_ignored = ignored;
+        self
     }
 
     /// Limits from the environment, falling back to the documented defaults.
@@ -637,6 +696,7 @@ impl ServeRateLimiter {
             env_limit("KANNAKA_SERVE_ASKS_PER_HOUR", DEFAULT_ASKS_PER_HOUR),
             env_limit("KANNAKA_SERVE_ASKS_PER_HOUR_TOTAL", DEFAULT_ASKS_PER_HOUR_TOTAL),
         )
+        .with_per_name(&std::env::var(PER_NAME_ENV).unwrap_or_default())
     }
 
     pub fn per_requester(&self) -> u32 {
@@ -645,6 +705,25 @@ impl ServeRateLimiter {
 
     pub fn global_limit(&self) -> u32 {
         self.global_limit
+    }
+
+    /// The per-name limits as `name=number`, sorted by name. For the startup
+    /// line.
+    pub fn per_name(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.per_name.iter().map(|(n, l)| format!("{n}={l}")).collect();
+        list.sort();
+        list
+    }
+
+    /// The [`PER_NAME_ENV`] entries that were ignored. For the startup line.
+    pub fn per_name_ignored(&self) -> &[String] {
+        &self.per_name_ignored
+    }
+
+    /// Asks per hour for one requester declaring `from`. The name is looked up
+    /// whole: a name that only contains a listed one gets the common limit.
+    pub fn limit_for(&self, from: Option<&str>) -> u32 {
+        from.and_then(|name| self.per_name.get(name).copied()).unwrap_or(self.per_requester)
     }
 
     /// Decide one inbound ask.
@@ -670,11 +749,19 @@ impl ServeRateLimiter {
     ///
     /// The global ceiling is still *checked* first, so a caller who rotates
     /// identity cannot seed a hundred fresh buckets past an exhausted node.
-    pub fn check(&mut self, key: &str, now_secs: u64) -> RateDecision {
+    ///
+    /// `from` is the name the envelope declares, as it came off the wire. It
+    /// picks the number ([`limit_for`](Self::limit_for)) and nothing else: the
+    /// bucket is still `key`, and the key is never searched for a name.
+    pub fn check(&mut self, key: &str, from: Option<&str>, now_secs: u64) -> RateDecision {
         self.global.roll(now_secs);
         if self.global.count >= self.global_limit {
             let first = self.global.mark_refused();
-            return RateDecision::Global { limit: self.global_limit, first_in_window: first };
+            return RateDecision::Global {
+                limit: self.global_limit,
+                first_in_window: first,
+                retry_after_secs: self.global.secs_left(now_secs),
+            };
         }
 
         // Drop expired entries before consulting capacity, so an hour of
@@ -700,14 +787,19 @@ impl ServeRateLimiter {
             }
         }
 
+        let limit = self.limit_for(from);
         let bucket = self
             .requesters
             .entry(key.to_string())
             .or_insert_with(|| Bucket::new(now_secs));
         bucket.roll(now_secs);
-        if bucket.count >= self.per_requester {
+        if bucket.count >= limit {
             let first = bucket.mark_refused();
-            return RateDecision::Requester { limit: self.per_requester, first_in_window: first };
+            return RateDecision::Requester {
+                limit,
+                first_in_window: first,
+                retry_after_secs: bucket.secs_left(now_secs),
+            };
         }
 
         bucket.count += 1;
@@ -746,6 +838,42 @@ fn env_limit(var: &str, default: u32) -> u32 {
         Ok(v) => v.trim().parse::<u32>().ok().filter(|n| *n > 0).unwrap_or(default),
         Err(_) => default,
     }
+}
+
+/// Environment variable giving some declared `from` names their own hourly
+/// limit: `city-private=300`, more than one separated by commas. Every other
+/// requester keeps `KANNAKA_SERVE_ASKS_PER_HOUR`.
+///
+/// **The name is declared by the caller**, like everything else a requester is
+/// keyed on (see [`requester_key`]): anyone on the bus who declares a listed
+/// name gets its number, per calling process. So a higher number here is only
+/// as safe as the hourly total, which still stops everybody.
+pub const PER_NAME_ENV: &str = "KANNAKA_SERVE_ASKS_PER_HOUR_FOR";
+
+/// The limits in a [`PER_NAME_ENV`] value, and the entries that were ignored.
+///
+/// An entry is ignored when it has no `=`, no name, a name no requester can
+/// declare (`?`, or longer than [`MAX_REQUESTER_ID_BYTES`]), or a number that
+/// is zero or not a number: as with the other two limits, a typo must not take
+/// anybody off the air. The rest of the list still counts. A name given twice
+/// keeps its last number.
+pub fn per_name_limits(value: &str) -> (HashMap<String, u32>, Vec<String>) {
+    let mut limits = HashMap::new();
+    let mut ignored = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let parsed = entry.rsplit_once('=').and_then(|(name, number)| {
+            let name = name.trim();
+            let limit = number.trim().parse::<u32>().ok().filter(|n| *n > 0)?;
+            (!name.is_empty() && name != "?" && !id_is_oversized(name)).then_some((name, limit))
+        });
+        match parsed {
+            Some((name, limit)) => {
+                limits.insert(name.to_string(), limit);
+            }
+            None => ignored.push(entry.to_string()),
+        }
+    }
+    (limits, ignored)
 }
 
 // ── 4. Refuse to start unbounded ───────────────────────────────────────────
@@ -1070,12 +1198,12 @@ mod tests {
 
         for i in 0..3 {
             let forged = requester_key(Some("kannaka-prime"), Some(attacker_inbox));
-            assert!(rl.check(&forged, 500).is_allow(), "forged ask {i}");
+            assert!(rl.check(&forged, None, 500).is_allow(), "forged ask {i}");
         }
         // The attacker has spent only its own bucket.
         assert!(
             !rl.check(
-                &requester_key(Some("kannaka-prime"), Some(attacker_inbox)),
+                &requester_key(Some("kannaka-prime"), Some(attacker_inbox)), None,
                 500
             )
             .is_allow(),
@@ -1085,7 +1213,7 @@ mod tests {
         let victim = requester_key(Some("kannaka-prime"), Some(victim_inbox));
         for i in 0..3 {
             assert!(
-                rl.check(&victim, 500).is_allow(),
+                rl.check(&victim, None, 500).is_allow(),
                 "the honest peer's ask {i} must still be answered"
             );
         }
@@ -1124,25 +1252,25 @@ mod tests {
     fn per_requester_limit_refuses_and_logs_once_per_window() {
         let mut rl = ServeRateLimiter::new(3, 100);
         for i in 0..3 {
-            assert!(rl.check("from:a", 1000).is_allow(), "ask {i} should pass");
+            assert!(rl.check("from:a", None, 1000).is_allow(), "ask {i} should pass");
         }
-        match rl.check("from:a", 1000) {
-            RateDecision::Requester { limit, first_in_window } => {
+        match rl.check("from:a", None, 1000) {
+            RateDecision::Requester { limit, first_in_window, .. } => {
                 assert_eq!(limit, 3);
                 assert!(first_in_window, "the first refusal in a window is logged");
             }
             other => panic!("expected a per-requester refusal, got {other:?}"),
         }
-        match rl.check("from:a", 1000) {
+        match rl.check("from:a", None, 1000) {
             RateDecision::Requester { first_in_window, .. } => {
                 assert!(!first_in_window, "later refusals must not log again");
             }
             other => panic!("expected a per-requester refusal, got {other:?}"),
         }
         // A different requester is unaffected by the first one's exhaustion.
-        assert!(rl.check("from:b", 1000).is_allow());
+        assert!(rl.check("from:b", None, 1000).is_allow());
         // ...and the window rolls.
-        assert!(rl.check("from:a", 1000 + WINDOW_SECS).is_allow());
+        assert!(rl.check("from:a", None, 1000 + WINDOW_SECS).is_allow());
     }
 
     #[test]
@@ -1152,21 +1280,21 @@ mod tests {
         // the per-requester limit never fires, and the global ceiling is the
         // only thing standing.
         for i in 0..5 {
-            assert!(rl.check(&format!("from:sock{i}"), 1000).is_allow(), "ask {i}");
+            assert!(rl.check(&format!("from:sock{i}"), None, 1000).is_allow(), "ask {i}");
             rl.commit_global(1000);
         }
-        match rl.check("from:sock99", 1000) {
-            RateDecision::Global { limit, first_in_window } => {
+        match rl.check("from:sock99", None, 1000) {
+            RateDecision::Global { limit, first_in_window, .. } => {
                 assert_eq!(limit, 5);
                 assert!(first_in_window);
             }
             other => panic!("expected a global refusal, got {other:?}"),
         }
         assert!(
-            !rl.check("from:honest", 1000).is_allow(),
+            !rl.check("from:honest", None, 1000).is_allow(),
             "the global ceiling is global — an honest caller waits too"
         );
-        assert!(rl.check("from:honest", 1000 + WINDOW_SECS).is_allow());
+        assert!(rl.check("from:honest", None, 1000 + WINDOW_SECS).is_allow());
     }
 
     #[test]
@@ -1180,7 +1308,7 @@ mod tests {
         let mut rl = ServeRateLimiter::new(u32::MAX, 5);
         for i in 0..500 {
             assert!(
-                rl.check(&format!("from:flood{i}"), 1000).is_allow(),
+                rl.check(&format!("from:flood{i}"), None, 1000).is_allow(),
                 "non-resonant ask {i} passes the limiter"
             );
             // ...and is then dropped by the resonance gate. No commit_global.
@@ -1192,11 +1320,11 @@ mod tests {
         );
         // The product is still on the air for everybody.
         for i in 0..5 {
-            assert!(rl.check("from:honest", 1000).is_allow(), "honest ask {i}");
+            assert!(rl.check("from:honest", None, 1000).is_allow(), "honest ask {i}");
             rl.commit_global(1000);
         }
         assert!(
-            !rl.check("from:honest", 1000).is_allow(),
+            !rl.check("from:honest", None, 1000).is_allow(),
             "and the ceiling still bounds what actually spends"
         );
     }
@@ -1204,12 +1332,195 @@ mod tests {
     #[test]
     fn a_refusal_says_something_polite() {
         let mut rl = ServeRateLimiter::new(1, 10);
-        assert!(rl.check("from:a", 0).is_allow());
-        let d = rl.check("from:a", 0);
+        assert!(rl.check("from:a", None, 0).is_allow());
+        let d = rl.check("from:a", None, 0);
         let text = d.refusal_text().expect("a refusal must have something to say");
         assert!(text.contains("rate limited"), "{text}");
         assert!(!text.contains("from:a"), "a refusal is not a reconnaissance surface: {text}");
         assert_eq!(RateDecision::Allow.refusal_text(), None);
+    }
+
+    /// Two askers from two calling processes, the way `serve` keys them.
+    fn asker(name: &str) -> String {
+        requester_key(Some(name), Some(&format!("_INBOX.req.{}.x.1", name.len())))
+    }
+
+    #[test]
+    fn a_listed_name_gets_its_own_number_and_everybody_else_the_common_one() {
+        let mut rl = ServeRateLimiter::new(60, 10_000).with_per_name("city-private=300");
+        assert_eq!(rl.per_name(), ["city-private=300"]);
+        assert!(rl.per_name_ignored().is_empty());
+
+        let (city, other) = (asker("city-private"), asker("kannaka-prime"));
+        for i in 0..300 {
+            assert!(rl.check(&city, Some("city-private"), 1000).is_allow(), "city-private ask {i}");
+        }
+        match rl.check(&city, Some("city-private"), 1000) {
+            RateDecision::Requester { limit, .. } => assert_eq!(limit, 300),
+            other => panic!("expected a per-requester refusal, got {other:?}"),
+        }
+        let d = rl.check(&city, Some("city-private"), 1000);
+        assert_eq!(
+            d.refusal_text().as_deref(),
+            Some("rate limited: this node answers at most 300 asks per requester per hour. Try again later."),
+            "the sentence names the number that applied"
+        );
+
+        for i in 0..60 {
+            assert!(rl.check(&other, Some("kannaka-prime"), 1000).is_allow(), "other ask {i}");
+        }
+        match rl.check(&other, Some("kannaka-prime"), 1000) {
+            RateDecision::Requester { limit, .. } => assert_eq!(limit, 60),
+            other => panic!("expected a per-requester refusal, got {other:?}"),
+        }
+        // No name declared: the common number.
+        for i in 0..60 {
+            assert!(rl.check("inbox:_INBOX.req.9+from:-", None, 1000).is_allow(), "nameless ask {i}");
+        }
+        assert!(!rl.check("inbox:_INBOX.req.9+from:-", None, 1000).is_allow());
+    }
+
+    #[test]
+    fn a_name_that_only_contains_a_listed_one_stays_at_the_common_number() {
+        let near = [
+            "xcity-private",
+            "city-private2",
+            "city-private ",
+            " city-private",
+            "City-Private",
+            "city",
+            "city-private=300",
+            "from:city-private",
+            "",
+            "?",
+        ];
+        let mut rl = ServeRateLimiter::new(60, 10_000).with_per_name("city-private=300");
+        for name in near {
+            assert_eq!(rl.limit_for(Some(name)), 60, "{name:?}");
+            // Its own bucket each, so only the number is under test.
+            let key = format!("test-bucket:{name}");
+            for i in 0..60 {
+                assert!(rl.check(&key, Some(name), 1000).is_allow(), "{name:?} ask {i}");
+            }
+            match rl.check(&key, Some(name), 1000) {
+                RateDecision::Requester { limit, .. } => assert_eq!(limit, 60, "{name:?}"),
+                other => panic!("{name:?}: expected a per-requester refusal, got {other:?}"),
+            }
+        }
+        // The key is never searched: a key that spells the listed name, asked
+        // under another declared name, gets the common number.
+        let key = requester_key(Some("city-private"), Some("_INBOX.req.5.x.1"));
+        assert!(key.contains("city-private"));
+        for _ in 0..60 {
+            assert!(rl.check(&key, Some("someone-else"), 1000).is_allow());
+        }
+        assert!(!rl.check(&key, Some("someone-else"), 1000).is_allow());
+        assert!(!rl.check(&key, None, 1000).is_allow());
+        assert_eq!(rl.limit_for(Some("city-private")), 300, "control: the whole name does match");
+    }
+
+    #[test]
+    fn the_total_still_stops_a_listed_name_and_everybody_else() {
+        let mut rl = ServeRateLimiter::new(60, 600).with_per_name("city-private=300");
+        let (city, other) = (asker("city-private"), asker("kannaka-prime"));
+        // Two calling processes under the listed name spend the whole total.
+        let second = requester_key(Some("city-private"), Some("_INBOX.req.777.x.1"));
+        for key in [&city, &second] {
+            for i in 0..300 {
+                assert!(rl.check(key, Some("city-private"), 1000).is_allow(), "ask {i}");
+                rl.commit_global(1000);
+            }
+        }
+        assert_eq!(rl.global_committed(), 600);
+        for (key, from) in [(&city, "city-private"), (&other, "kannaka-prime")] {
+            match rl.check(key, Some(from), 1000) {
+                RateDecision::Global { limit, .. } => assert_eq!(limit, 600, "{from}"),
+                other => panic!("{from}: expected a refusal by the total, got {other:?}"),
+            }
+        }
+        assert!(rl.check(&other, Some("kannaka-prime"), 1000 + WINDOW_SECS).is_allow());
+    }
+
+    #[test]
+    fn a_bad_entry_in_the_per_name_list_is_ignored_and_the_rest_counts() {
+        let (limits, ignored) = per_name_limits(
+            " city-private = 300 , zero=0, word=many, =5, noequals, neg=-1, big=4294967296, ?=9, ,other=7,other=8",
+        );
+        assert_eq!(limits.len(), 2, "{limits:?}");
+        assert_eq!(limits.get("city-private"), Some(&300));
+        assert_eq!(limits.get("other"), Some(&8), "a name given twice keeps its last number");
+        assert_eq!(ignored, ["zero=0", "word=many", "=5", "noequals", "neg=-1", "big=4294967296", "?=9"]);
+
+        let long = format!("{}=5", "n".repeat(MAX_REQUESTER_ID_BYTES + 1));
+        assert_eq!(per_name_limits(&long), (HashMap::new(), vec![long.clone()]));
+        assert_eq!(per_name_limits(""), (HashMap::new(), vec![]));
+        assert_eq!(per_name_limits(" , "), (HashMap::new(), vec![]));
+
+        // A limiter built from a list with a bad entry still serves: the bad
+        // name falls back to the common number, it is not refused.
+        let mut rl = ServeRateLimiter::new(2, 100).with_per_name("zero=0,city-private=3");
+        assert_eq!(rl.per_name(), ["city-private=3"]);
+        assert_eq!(rl.per_name_ignored(), ["zero=0"]);
+        assert_eq!(rl.limit_for(Some("zero")), 2);
+        assert!(rl.check("k", Some("zero"), 0).is_allow());
+        // No list at all is today's behaviour.
+        let plain = ServeRateLimiter::new(2, 100);
+        assert!(plain.per_name().is_empty());
+        assert_eq!(plain.limit_for(Some("city-private")), 2);
+    }
+
+    #[test]
+    fn a_refusal_can_be_read_by_a_program() {
+        // By the requester's own limit, 100 seconds into its window.
+        let mut rl = ServeRateLimiter::new(1, 2);
+        assert!(rl.check("k", None, 5000).is_allow());
+        assert_eq!(RateDecision::Allow.refusal_reply("kannaka-prime"), None);
+        assert_eq!(RateDecision::Allow.limited_by(), None);
+        assert_eq!(RateDecision::Allow.retry_after_secs(), None);
+        let d = rl.check("k", None, 5100);
+        assert_eq!(
+            d.refusal_reply("kannaka-prime"),
+            Some(json!({
+                "from": "kannaka-prime",
+                "error": "rate limited: this node answers at most 1 asks per requester per hour. Try again later.",
+                "refused": "limit",
+                "limited_by": "requester",
+                "retry_after_secs": WINDOW_SECS - 100,
+            }))
+        );
+        // The last second of the window still says one second, never zero.
+        assert_eq!(rl.check("k", None, 5000 + WINDOW_SECS - 1).retry_after_secs(), Some(1));
+        // The first second says the whole window.
+        assert!(rl.check("fresh", None, 7000).is_allow());
+        assert_eq!(rl.check("fresh", None, 7000).retry_after_secs(), Some(WINDOW_SECS));
+        // ...and after it the ask is answered again.
+        assert!(rl.check("k", None, 5000 + WINDOW_SECS).is_allow());
+
+        // By the total, whose window is the node's own and not the requester's.
+        let mut rl = ServeRateLimiter::new(60, 2);
+        for now in [10_000, 10_500] {
+            assert!(rl.check("a", None, now).is_allow());
+            rl.commit_global(now);
+        }
+        let d = rl.check("b", None, 11_000);
+        assert_eq!(
+            d.refusal_reply("kannaka-prime"),
+            Some(json!({
+                "from": "kannaka-prime",
+                "error": "rate limited: this node answers at most 2 asks per hour in total. Try again later.",
+                "refused": "limit",
+                "limited_by": "total",
+                "retry_after_secs": WINDOW_SECS - 1000,
+            }))
+        );
+        // Every refusal, at any second of a window, is within the window.
+        let mut rl = ServeRateLimiter::new(1, 1000);
+        assert!(rl.check("k", None, 20_000).is_allow());
+        for now in 20_000..20_000 + WINDOW_SECS {
+            let secs = rl.check("k", None, now).retry_after_secs().expect("a refusal");
+            assert!((1..=WINDOW_SECS).contains(&secs), "{secs} at {now}");
+            assert_eq!(now + secs, 20_000 + WINDOW_SECS, "it names the second the window ends");
+        }
     }
 
     #[test]
@@ -1258,7 +1569,7 @@ mod tests {
         let pad = "Z".repeat(4096);
         for i in 0..MAX_TRACKED_REQUESTERS {
             let key = requester_key(Some(&format!("{pad}{i}")), None);
-            assert!(rl.check(&key, 1000).is_allow(), "ask {i}");
+            assert!(rl.check(&key, None, 1000).is_allow(), "ask {i}");
         }
         assert_eq!(rl.tracked(), MAX_TRACKED_REQUESTERS);
         // BYTES, not entries — the check has to be as strong as the thing it
@@ -1282,39 +1593,39 @@ mod tests {
         // what this test exercises.
         let mut rl = ServeRateLimiter::new(1, u32::MAX);
         for i in 0..MAX_TRACKED_REQUESTERS {
-            assert!(rl.check(&format!("from:s{i}"), 1000).is_allow(), "ask {i}");
+            assert!(rl.check(&format!("from:s{i}"), None, 1000).is_allow(), "ask {i}");
         }
         assert_eq!(rl.tracked(), MAX_TRACKED_REQUESTERS);
         // #1124: a new caller is served, not locked out, and the map stays bounded.
-        assert!(rl.check("from:one-too-many", 1001).is_allow(), "a new caller must not be locked out by a full map");
+        assert!(rl.check("from:one-too-many", None, 1001).is_allow(), "a new caller must not be locked out by a full map");
         assert_eq!(rl.tracked(), MAX_TRACKED_REQUESTERS, "eviction keeps the map at its cap");
         // An hour later the stale entries are reclaimed and the node serves again.
-        assert!(rl.check("from:later", 1000 + WINDOW_SECS).is_allow());
+        assert!(rl.check("from:later", None, 1000 + WINDOW_SECS).is_allow());
     }
 
     // #1124: the flood evicts its own oldest buckets, not a newer caller's.
     #[test]
     fn a_full_map_evicts_the_oldest_bucket() {
         let mut rl = ServeRateLimiter::new(1, u32::MAX);
-        assert!(rl.check("from:early", 1000).is_allow());
+        assert!(rl.check("from:early", None, 1000).is_allow());
         for i in 0..MAX_TRACKED_REQUESTERS - 2 {
-            assert!(rl.check(&format!("from:flood{i}"), 1100).is_allow());
+            assert!(rl.check(&format!("from:flood{i}"), None, 1100).is_allow());
         }
-        assert!(rl.check("from:honest", 1200).is_allow());
-        assert!(!rl.check("from:honest", 1200).is_allow(), "control: the per-requester limit holds");
+        assert!(rl.check("from:honest", None, 1200).is_allow());
+        assert!(!rl.check("from:honest", None, 1200).is_allow(), "control: the per-requester limit holds");
         assert_eq!(rl.tracked(), MAX_TRACKED_REQUESTERS);
 
-        assert!(rl.check("from:newcomer", 1300).is_allow());
+        assert!(rl.check("from:newcomer", None, 1300).is_allow());
         assert!(!rl.requesters.contains_key("from:early"), "the oldest bucket is the one evicted");
-        assert!(!rl.check("from:honest", 1300).is_allow(), "a newer caller's spent bucket is kept, not reset");
+        assert!(!rl.check("from:honest", None, 1300).is_allow(), "a newer caller's spent bucket is kept, not reset");
     }
 
     #[test]
     fn a_backwards_clock_does_not_freeze_a_bucket() {
         let mut rl = ServeRateLimiter::new(1, 10);
-        assert!(rl.check("from:a", 10_000).is_allow());
-        assert!(!rl.check("from:a", 10_000).is_allow());
-        assert!(rl.check("from:a", 9_000).is_allow(), "a clock jump back rolls the window");
+        assert!(rl.check("from:a", None, 10_000).is_allow());
+        assert!(!rl.check("from:a", None, 10_000).is_allow());
+        assert!(rl.check("from:a", None, 9_000).is_allow(), "a clock jump back rolls the window");
     }
 
     // ── 4. spend posture ───────────────────────────────────────────────────

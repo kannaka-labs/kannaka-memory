@@ -35,7 +35,9 @@
 //!     the args validate, runs the command template and audits the
 //!     result. Anything not in the whitelist is rejected with status
 //!     `unknown_verb`. There is no eval; arg substitution is plain
-//!     string templating (`{{args.foo}}`, `{{from}}`).
+//!     string templating (`{{args.foo}}`, `{{from}}`). A handler with a
+//!     `stdin` template gets the message's words on standard input, and on
+//!     no command line; prefer it for anything somebody wrote.
 //!
 //!   kannaka inbox tail [--agent-id <id>] [--last <N>]
 //!     Subscribes to `KANNAKA.inbox.audit` and prints every conversation
@@ -50,7 +52,8 @@
 //!   timeout_secs = 30
 //!
 //!   [handler.recall]
-//!   cmd = "kannaka recall '{{args.query}}' --top-k 3"
+//!   cmd = "kannaka recall --stdin --top-k 3"
+//!   stdin = "{{args.query}}"
 //!   args = ["query"]
 //!
 //! The `args` list declares which arg keys the handler *requires*. Extra
@@ -193,6 +196,9 @@ struct HandlerSpec {
     /// caller knows what a verb does without reading the operator's
     /// handlers.toml.
     description: Option<String>,
+    /// What the command gets on its standard input. `cmd` may then hold no
+    /// `{{args.…}}`: the point is that the words are on no command line.
+    stdin_template: Option<String>,
 }
 
 /// Verb → spec.
@@ -228,28 +234,35 @@ fn load_handlers(path: &PathBuf) -> Result<HandlerTable, String> {
             .get("description")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let stdin_template = match tbl.get("stdin") {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| format!("handler.{verb}.stdin is not a string"))?.to_string()),
+        };
+        if stdin_template.is_some() && cmd_template.contains("{{args.") {
+            return Err(format!("handler.{verb}: with `stdin`, `cmd` may not hold {{{{args.…}}}}"));
+        }
         out.insert(
             verb.clone(),
-            HandlerSpec { cmd_template, required_args, timeout_secs, description },
+            HandlerSpec { cmd_template, required_args, timeout_secs, description, stdin_template },
         );
     }
     Ok(out)
 }
 
-/// Wrap `s` in single quotes for safe inclusion inside another sh -c
-/// invocation. Any single-quote inside is closed-and-re-opened.
-fn shell_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+/// One line for each handler that still writes a message's words into a command
+/// line. The shell itself does not show them, and neither does `echo`, but any
+/// other program such a line starts does.
+fn load_warnings(handlers: &HandlerTable) -> Vec<String> {
+    let mut verbs: Vec<&String> = handlers
+        .iter()
+        .filter(|(_, s)| s.stdin_template.is_none() && s.cmd_template.contains("{{args."))
+        .map(|(v, _)| v)
+        .collect();
+    verbs.sort();
+    verbs
+        .into_iter()
+        .map(|v| format!("handler '{v}' puts what a message says on the command line of the programs it starts; give it `stdin = \"{{{{args.…}}}}\"` instead"))
+        .collect()
 }
 
 /// Resolve `{{args.foo}}` and `{{from}}` in `template` against a message.
@@ -284,7 +297,7 @@ fn render_cmd(
 #[cfg(feature = "nats")]
 pub(crate) fn handle_inbox_send(cfg: &KannakaConfig, args: &[String]) {
     use std::time::Duration;
-    const USAGE: &str = "Usage: kannaka inbox send <to> <verb> [--arg key=val ...] [--from <id>] [--wait [secs]] [--nats-url URL]";
+    const USAGE: &str = "Usage: kannaka inbox send <to> <verb> [--arg key=val ... | --stdin] [--from <id>] [--wait [secs]] [--nats-url URL]\n--stdin reads the arguments as one JSON object from standard input.";
     if args.len() < 4 {
         eprintln!("{USAGE}");
         process::exit(1);
@@ -301,6 +314,17 @@ pub(crate) fn handle_inbox_send(cfg: &KannakaConfig, args: &[String]) {
                 from = flag_value(args, i, "--from", USAGE).to_string();
                 i += 2;
             }
+            "--stdin" => {
+                let text = super::text_from_stdin("inbox send", args.iter().any(|a| a == "--arg") as usize);
+                match kannaka_memory::text_input::inbox_args(&text) {
+                    Ok(m) => arg_map = m,
+                    Err(e) => {
+                        eprintln!("inbox send: {e}; nothing was sent");
+                        process::exit(2);
+                    }
+                }
+                i += 1;
+            }
             "--arg" => {
                 let kv = flag_value(args, i, "--arg", USAGE);
                 if let Some(eq) = kv.find('=') {
@@ -308,7 +332,7 @@ pub(crate) fn handle_inbox_send(cfg: &KannakaConfig, args: &[String]) {
                     let v = kv[eq + 1..].to_string();
                     arg_map.insert(k, serde_json::Value::String(v));
                 } else {
-                    eprintln!("--arg expects key=value, got: {kv}");
+                    eprintln!("--arg expects key=value");
                     process::exit(1);
                 }
                 i += 2;
@@ -538,6 +562,9 @@ pub(crate) fn handle_inbox_serve(cfg: &KannakaConfig, args: &[String]) {
             HandlerTable::new()
         }
     };
+    for line in load_warnings(&handlers) {
+        eprintln!("[inbox serve] {line}");
+    }
     eprintln!("[inbox serve] {} verbs registered: {}", handlers.len(), handlers.keys().cloned().collect::<Vec<_>>().join(", "));
 
     let transport = match kannaka_memory::nats::SwarmTransport::connect(&nats_url) {
@@ -686,24 +713,35 @@ fn run_one(
         }
     }
     let rendered = render_cmd(&spec.cmd_template, from, args);
+    // The shell gets the message's words on its standard input either way. With
+    // `stdin` they are the command's own input. Without it they are inside the
+    // command line the operator wrote, so that line is what goes in, and the
+    // shell reads it from there (`load_warnings` says what is left to do).
+    let (script, input) = match &spec.stdin_template {
+        Some(t) => (rendered, render_cmd(t, from, args)),
+        None => (r#"eval "$(cat)""#.to_string(), rendered),
+    };
     // Wrap with /usr/bin/timeout so a runaway handler can't pin the
     // serve loop. The kill-after limit is +5s past the soft timeout,
     // chosen so a well-behaved cmd that respects its own timeout
     // exits cleanly first. Falls back to no-timeout on platforms
     // without /usr/bin/timeout.
-    let wrapped = if std::path::Path::new("/usr/bin/timeout").exists() {
-        format!("/usr/bin/timeout --kill-after={kill}s {soft}s sh -c {q}",
-            kill = spec.timeout_secs + 5,
-            soft = spec.timeout_secs,
-            q = shell_quote(&rendered),
-        )
+    let mut command = if std::path::Path::new("/usr/bin/timeout").exists() {
+        let mut c = std::process::Command::new("/usr/bin/timeout");
+        c.arg(format!("--kill-after={}s", spec.timeout_secs + 5))
+            .arg(format!("{}s", spec.timeout_secs))
+            .arg("sh");
+        c
     } else {
-        rendered.clone()
+        std::process::Command::new("sh")
     };
-    let output = std::process::Command::new("sh")
+    command
         .arg("-c")
-        .arg(&wrapped)
-        .output();
+        .arg(&script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = kannaka_memory::text_input::spawn_with_input(&mut command, &input)
+        .and_then(|c| c.wait_with_output());
     match output {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -802,6 +840,58 @@ pub(crate) fn handle_inbox_tail(_cfg: &KannakaConfig, _args: &[String]) {
 #[cfg(all(test, feature = "nats"))]
 mod tests {
     use super::*;
+
+    fn table(toml: &str) -> Result<HandlerTable, String> {
+        let p = std::env::temp_dir().join(format!("km-handlers-{}.toml", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&p, toml).unwrap();
+        let t = load_handlers(&p);
+        let _ = std::fs::remove_file(&p);
+        t
+    }
+
+    /// The shell, and the `timeout` above it, show no word of a message.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handler_runs_with_the_message_on_no_command_line() {
+        let t = table(
+            r#"
+[handler.private]
+cmd = "cat; tr '\\0' ' ' < /proc/$PPID/cmdline; tr '\\0' ' ' < /proc/$$/cmdline; env"
+stdin = "{{args.query}}"
+args = ["query"]
+[handler.quoted]
+cmd = "echo 'said {{args.query}}'; tr '\\0' ' ' < /proc/$PPID/cmdline; tr '\\0' ' ' < /proc/$$/cmdline; env; exit 3"
+[handler.done]
+cmd = "echo 'said {{args.query}}' | tr a-z A-Z"
+"#,
+        )
+        .unwrap();
+        let args = inbox_args_of("plumkettle \"quay\"; $(false)");
+        let (status, out) = run_one(&t, "me", "peer", "private", &args);
+        assert_eq!(status, "ok", "{out}");
+        assert!(out.starts_with("plumkettle \"quay\"; $(false)"), "{out}");
+        assert_eq!(out.matches("plumkettle").count(), 1, "{out}");
+        assert!(out.contains("sh -c cat; tr"), "the check cannot see the shell: {out}");
+        let args = inbox_args_of("plumkettle");
+        assert_eq!(run_one(&t, "me", "peer", "done", &args), ("ok", "SAID PLUMKETTLE".to_string()));
+        // An operator's older line: its exit code is kept, and nothing of it shows.
+        let (status, out) = run_one(&t, "me", "peer", "quoted", &args);
+        assert!(status == "handler_failed" && out.contains("exit=Some(3)") && !out.contains("plumkettle"), "{status} {out}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inbox_args_of(query: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_value(serde_json::json!({ "query": query })).unwrap()
+    }
+
+    #[test]
+    fn a_handler_that_writes_words_into_a_command_line_is_named() {
+        let t = table("[handler.recall]\ncmd = \"kannaka recall '{{args.q}}'\"\n[handler.ok]\ncmd = \"kannaka recall --stdin\"\nstdin = \"{{args.q}}\"\n[handler.ping]\ncmd = \"hostname\"").unwrap();
+        let w = load_warnings(&t);
+        assert!(w.len() == 1 && w[0].contains("'recall'") && w[0].contains("stdin = \"{{args.…}}\""), "{w:?}");
+        assert!(table("[handler.x]\ncmd = \"echo {{args.q}}\"\nstdin = \"{{args.q}}\"").is_err());
+        assert!(table("[handler.x]\ncmd = \"cat\"\nstdin = 7").is_err());
+    }
 
     #[test]
     fn no_listener_is_reported_as_not_delivered() {

@@ -83,6 +83,8 @@ pub mod collective;
 pub mod sensemaking;
 pub mod immune;
 pub mod temporal;
+/// `--stdin`: the text of a remember, recall or search off the argument list.
+pub mod text_input;
 pub mod gap;
 pub mod research_planner;
 pub mod swarm_fitness;

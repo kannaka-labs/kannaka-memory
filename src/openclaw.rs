@@ -2317,8 +2317,10 @@ impl KannakaMemorySystem {
             let drive = out.first().map(|r| r.strength);
             let n = self.novelty.as_mut().unwrap().observe_recall("recall", drive);
             eprintln!(
-                "[novelty] query={:?} familiarity={:.3} surprise={:.3} theta={:.3} novel={}",
-                query,
+                // How long the query was, never its words: this line goes to
+                // the log of whatever ran the recall.
+                "[novelty] query_chars={} familiarity={:.3} surprise={:.3} theta={:.3} novel={}",
+                query.chars().count(),
                 drive.unwrap_or(0.0),
                 n.score,
                 n.theta,

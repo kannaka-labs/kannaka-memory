@@ -19,16 +19,18 @@ pub(crate) fn handle_orchestrate(args: &[String]) {
 
     match sub {
         "run" => {
-            let task = match args.get(2) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Usage: kannaka orchestrate run \"task description\"");
-                    process::exit(1);
+            let task = if args.iter().any(|a| a == "--stdin") {
+                super::text_from_stdin("orchestrate run", args[2..].iter().filter(|a| *a != "--stdin").count())
+            } else {
+                match args.get(2) {
+                    Some(t) => t.clone(),
+                    None => {
+                        eprintln!("Usage: kannaka orchestrate run (\"task description\" | --stdin)");
+                        process::exit(1);
+                    }
                 }
             };
-            let status = std::process::Command::new("kannaktopus")
-                .args(["run", task])
-                .status();
+            let status = kannaka_memory::agent::kannaktopus_run(&task, false).and_then(|mut c| c.wait());
             match status {
                 Ok(s) if !s.success() => {
                     process::exit(s.code().unwrap_or(1));
@@ -319,7 +321,7 @@ pub(crate) fn handle_config(cfg: &KannakaConfig, args: &[String]) {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn handle_search(sys: &kannaka_memory::openclaw::KannakaMemorySystem, args: &[String]) {
-    const USAGE: &str = "Usage: kannaka search \"query\" [--limit N] [--json]";
+    const USAGE: &str = "Usage: kannaka search (\"query\" | --stdin) [--limit N] [--json]";
     if args.len() < 2 {
         eprintln!("{USAGE}");
         eprintln!();
@@ -330,6 +332,7 @@ pub(crate) fn handle_search(sys: &kannaka_memory::openclaw::KannakaMemorySystem,
     let mut limit = 20usize;
     let mut json_out = false;
     let mut query_parts = Vec::new();
+    let mut from_stdin = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -339,6 +342,10 @@ pub(crate) fn handle_search(sys: &kannaka_memory::openclaw::KannakaMemorySystem,
             }
             "--json" => {
                 json_out = true;
+                i += 1;
+            }
+            kannaka_memory::text_input::FLAG => {
+                from_stdin = true;
                 i += 1;
             }
             // Accepted everywhere for consistency; search itself never
@@ -356,7 +363,11 @@ pub(crate) fn handle_search(sys: &kannaka_memory::openclaw::KannakaMemorySystem,
             }
         }
     }
-    let query = query_parts.join(" ");
+    let query = if from_stdin {
+        super::text_from_stdin("search", query_parts.len())
+    } else {
+        query_parts.join(" ")
+    };
     match sys.search(&query, limit) {
         Ok(results) => {
             if json_out {
