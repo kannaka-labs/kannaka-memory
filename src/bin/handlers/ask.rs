@@ -10,7 +10,10 @@ use super::{compact_input, data_dir, flag_value, parse_flag_value, KannakaConfig
 
 const ASK_USAGE: &str = "Usage: kannaka ask [--session <id>] [--quiet-tools] [--no-tools] \
 [--no-recall|--full-recall] [--recall-query \"text\"] [--remote <agent_id|broadcast>] \
-[--remote-timeout <seconds>] [--nats-url <url>] \"your question\"\n\
+[--remote-timeout <seconds>] [--nats-url <url>] (\"your question\" | --stdin | --stdin-json)\n\
+\n\
+--stdin reads the question from standard input, --stdin-json an object \
+{\"text\": …, \"recall_query\": …}: nothing asked is then on the command line.\n\
 \n\
 --remote carries the recall mode to the peer (#746): the default attention beam, \
 --no-recall and --full-recall are all honoured. The peer does NOT run the tool loop, \
@@ -307,6 +310,7 @@ pub(crate) fn handle_ask(
     let mut remote: Option<String> = None;
     let mut remote_timeout_secs: u64 = 60;
     let mut parts: Vec<String> = Vec::new();
+    let (mut stdin, mut stdin_json) = (false, false);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -324,6 +328,8 @@ pub(crate) fn handle_ask(
             // Consumed here so it never leaks into the prompt; the value is
             // picked up by resolve_nats_url's scan in handle_ask_remote.
             "--nats-url" => { let _ = flag_value(args, i, "--nats-url", ASK_USAGE); i += 2; }
+            "--stdin" => { stdin = true; i += 1; }
+            "--stdin-json" => { stdin_json = true; i += 1; }
             other if other.starts_with("--") => {
                 // A typo'd flag must NOT silently become part of the question.
                 eprintln!("ask: unknown flag: {other}");
@@ -333,7 +339,26 @@ pub(crate) fn handle_ask(
             _ => { parts.push(args[i].clone()); i += 1; }
         }
     }
-    let prompt = parts.join(" ").trim().to_string();
+    let from_stdin = stdin || stdin_json;
+    let mut prompt = parts.join(" ").trim().to_string();
+    if from_stdin {
+        let elsewhere = parts.len() + (stdin && stdin_json) as usize + (stdin_json && recall_query.is_some()) as usize;
+        let text = super::text_from_stdin("ask", elsewhere);
+        if stdin_json {
+            match kannaka_memory::text_input::ask_fields(&text) {
+                Ok((t, q)) => {
+                    prompt = t.trim().to_string();
+                    recall_query = q;
+                }
+                Err(e) => {
+                    eprintln!("ask: {e}; nothing was asked");
+                    process::exit(2);
+                }
+            }
+        } else {
+            prompt = text.trim().to_string();
+        }
+    }
     if prompt.is_empty() {
         eprintln!("{ASK_USAGE}");
         process::exit(1);
@@ -423,7 +448,9 @@ pub(crate) fn handle_ask(
                 eprintln!("[agent] {} tool call(s):", result.tool_calls.len());
                 for tc in &result.tool_calls {
                     let mark = if tc.is_error { "!" } else { "·" };
-                    eprintln!("  {mark} {}({})", tc.name, compact_input(&tc.input));
+                    // A tool's input is made from what was asked.
+                    let input = if from_stdin { "…".to_string() } else { compact_input(&tc.input) };
+                    eprintln!("  {mark} {}({input})", tc.name);
                 }
             }
             // Hardening priority #6 — surface the silent-empty path. The
@@ -461,7 +488,9 @@ pub(crate) fn handle_ask(
             // statusline activity feed. Runs AFTER the answer is printed
             // so the user never waits on NATS; failures never affect the
             // exit code.
-            publish_ask_activity(cfg, &prompt);
+            // The pulse says that something was asked; its opening words only
+            // when they were on the command line anyway.
+            publish_ask_activity(cfg, if from_stdin { "" } else { &prompt });
         }
         Err(e) => {
             eprintln!("agent error: {e}");

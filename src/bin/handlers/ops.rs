@@ -19,16 +19,18 @@ pub(crate) fn handle_orchestrate(args: &[String]) {
 
     match sub {
         "run" => {
-            let task = match args.get(2) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Usage: kannaka orchestrate run \"task description\"");
-                    process::exit(1);
+            let task = if args.iter().any(|a| a == "--stdin") {
+                super::text_from_stdin("orchestrate run", args[2..].iter().filter(|a| *a != "--stdin").count())
+            } else {
+                match args.get(2) {
+                    Some(t) => t.clone(),
+                    None => {
+                        eprintln!("Usage: kannaka orchestrate run (\"task description\" | --stdin)");
+                        process::exit(1);
+                    }
                 }
             };
-            let status = std::process::Command::new("kannaktopus")
-                .args(["run", task])
-                .status();
+            let status = kannaka_memory::agent::kannaktopus_run(&task, false).and_then(|mut c| c.wait());
             match status {
                 Ok(s) if !s.success() => {
                     process::exit(s.code().unwrap_or(1));

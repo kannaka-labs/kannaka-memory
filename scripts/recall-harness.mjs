@@ -113,10 +113,11 @@ function lastDreamIso() {
 
 // ── recall ────────────────────────────────────────────────────────────────
 function recall(query, k, env) {
-  const out = execFileSync(BIN, ["recall", query, "--top-k", String(k)], {
+  const out = execFileSync(BIN, ["recall", "--stdin", "--top-k", String(k)], {
     encoding: "utf8",
+    input: query,
     // stderr carries the HRM load banner; keep it off stdout so JSON parses.
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore"],
     env: { ...process.env, ...env },
     maxBuffer: 32 * 1024 * 1024,
   });

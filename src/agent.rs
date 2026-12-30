@@ -393,7 +393,7 @@ pub fn dispatch_tool(
             if task.is_empty() {
                 return ("orchestrate_run requires a non-empty task".into(), true);
             }
-            match std::process::Command::new("kannaktopus").args(["run", task]).output() {
+            match kannaktopus_run(task, true).and_then(|c| c.wait_with_output()) {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -406,6 +406,17 @@ pub fn dispatch_tool(
         }
         other => (format!("unknown tool: {other}"), true),
     }
+}
+
+/// `kannaktopus run --stdin` with the task on its standard input: what was asked
+/// for is on no command line. `capture` keeps its output for `wait_with_output`.
+pub fn kannaktopus_run(task: &str, capture: bool) -> std::io::Result<std::process::Child> {
+    let mut c = std::process::Command::new("kannaktopus");
+    c.args(["run", crate::text_input::FLAG]);
+    if capture {
+        c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    }
+    crate::text_input::spawn_with_input(&mut c, task)
 }
 
 /// Render surfaced memories for the prompt. Under an arm that omits ids

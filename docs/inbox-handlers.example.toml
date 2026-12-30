@@ -10,6 +10,9 @@
 #
 # Field reference:
 #   cmd           required — command line to run after substitution
+#   stdin         what the command gets on standard input. Use it for anything
+#                 somebody wrote: `cmd` may then hold no `{{args.…}}`, and the
+#                 words are on no command line
 #   args          required arg keys; missing → status = "arg_missing"
 #   timeout_secs  soft timeout via /usr/bin/timeout (default 60)
 #   description   optional one-line summary surfaced in the radio's
@@ -39,7 +42,10 @@ timeout_secs = 5
 description = "Echo a friendly greeting to {{args.name}}"
 
 [handler.recall]
-cmd = "kannaka recall '{{args.query}}' --top-k 3"
+# `stdin`: what was asked goes to the command on standard input. Written into
+# `cmd` it would be on a command line every account on the host can read.
+cmd = "kannaka recall --stdin --top-k 3"
+stdin = "{{args.query}}"
 args = ["query"]
 timeout_secs = 30
 description = "Recall the top 3 memories that resonate with the query"

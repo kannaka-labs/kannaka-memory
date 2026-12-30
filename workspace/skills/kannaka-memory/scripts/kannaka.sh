@@ -49,7 +49,7 @@ case "$COMMAND" in
         [[ -z "$TEXT" ]] && die "Usage: kannaka.sh [--dolt] remember <text>"
         require_bin
         echo "Storing memory..."
-        "$KANNAKA_BIN" $DOLT_FLAG remember "$TEXT"
+        printf '%s' "$TEXT" | "$KANNAKA_BIN" $DOLT_FLAG remember --stdin
         ;;
 
     recall|search)
@@ -57,7 +57,7 @@ case "$COMMAND" in
         TOP_K="${2:-5}"
         [[ -z "$QUERY" ]] && die "Usage: kannaka.sh [--dolt] recall <query> [top-k]"
         require_bin
-        "$KANNAKA_BIN" $DOLT_FLAG recall "$QUERY" --top-k "$TOP_K"
+        printf '%s' "$QUERY" | "$KANNAKA_BIN" $DOLT_FLAG recall --stdin --top-k "$TOP_K"
         ;;
 
     dream)

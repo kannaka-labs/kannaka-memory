@@ -400,6 +400,7 @@ FLAGS:
   --since <YEAR>        only works published since YEAR
   --min-citations <N>   minimum citation count
   --ingest              store the results as memories (deduped by OpenAlex id)
+  --stdin               read the query from standard input instead
 
 EXAMPLES:
   kannaka research "phase singularities cortex" --since 2022 --min-citations 5
@@ -413,6 +414,7 @@ EXAMPLES:
 
 FLAGS:
   --topic <T>        pick a finding matching topic T
+  --stdin            read the topic from standard input instead
   --json             emit structured JSON
   --max-chars <N>    cap the rendered length
 

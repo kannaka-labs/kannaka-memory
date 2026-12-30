@@ -1,4 +1,4 @@
-//! `remember|recall|search --stdin`: the text is on no argument list, in no
+//! `--stdin`, for every command that takes text: the text is on no argument list, in no
 //! environment, in no message and in no temporary file.
 //!
 //! Each check starts the real binary on a store of its own (its own data dir,
@@ -159,7 +159,7 @@ fn remember_and_recall_from_stdin_leave_no_copy_of_the_text_anywhere_else() {
 fn unusable_input_is_refused_plainly_and_never_repeated() {
     let home = Home::new("bad");
     let bad_utf8 = [TEXT.as_bytes(), b" \xff\xfe"].concat();
-    for command in ["remember", "recall", "search"] {
+    for command in ["remember", "recall", "search", "ask", "research", "neighbors", "dispatch"] {
         for (args, input, says) in [
             (vec![command, "--stdin"], &b""[..], "held no text"),
             (vec![command, "--stdin"], &b" \r\n\n"[..], "held no text"),
@@ -167,6 +167,9 @@ fn unusable_input_is_refused_plainly_and_never_repeated() {
             (vec![command, "--stdin", TEXT], TEXT.as_bytes(), "one way"),
             (vec![command, "--stdin", "--no-such-flag"], TEXT.as_bytes(), "unknown flag: --no-such-flag"),
         ] {
+            if says.starts_with("unknown") && matches!(command, "research" | "neighbors" | "dispatch") {
+                continue; // these pass over a flag they do not know
+            }
             let (o, _) = home.run(&args, input);
             assert_eq!(o.status.code(), Some(2), "{command} {says}: {}", stderr(&o));
             assert!(stderr(&o).contains(says), "{command}: {}", stderr(&o));
@@ -177,6 +180,105 @@ fn unusable_input_is_refused_plainly_and_never_repeated() {
     let (o, seen) = home.run(&["recall", "--remote", "--stdin", "--timeout", "1"], TEXT.as_bytes());
     assert!(!o.status.success() && !seen.on_argv && !seen.in_environ && !has_text(&o.stderr), "{}", stderr(&o));
     assert_eq!(home.files_with_the_text("data"), Vec::<String>::new(), "something was stored");
+}
+
+/// A model that answers one question: what it was sent, once it has answered.
+fn one_answer() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        loop {
+            let text = String::from_utf8_lossy(&got).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").and_then(|n| n.trim().parse::<usize>().ok()));
+                if body.len() >= len.unwrap_or(0) {
+                    break;
+                }
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "the question was cut off");
+            got.extend_from_slice(&buf[..n]);
+        }
+        let body = r#"{"message":{"role":"assistant","content":"At noon."},"done":true}"#;
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        String::from_utf8_lossy(&got).to_string()
+    });
+    (url, served)
+}
+
+#[test]
+fn a_question_reaches_the_model_and_shows_nowhere_on_the_way() {
+    let json = serde_json::json!({ "text": TEXT, "recall_query": "plumkettle" }).to_string();
+    for (args, input) in [
+        (&["ask", "--no-tools", "--stdin"][..], TEXT.to_string()),
+        (&["--stdin", "ask"], TEXT.to_string()),
+        (&["ask", "--no-recall", "--stdin-json"], json.clone()),
+        (&["ask", "--full-recall", "--no-tools", "--stdin-json"], json),
+    ] {
+        let home = Home::new("ask");
+        let (url, served) = one_answer();
+        std::fs::write(home.0.join("data/config.toml"), format!("[llm]\nprovider = \"ollama\"\nmodel = \"m\"\nbase_url = \"{url}\"\n")).unwrap();
+        let (o, seen) = home.run(args, input.as_bytes());
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "At noon.");
+        assert!(served.join().unwrap().contains(TEXT), "{args:?}: the model was not asked this");
+        assert!(seen.looks > 5 && !seen.on_argv && !seen.in_environ && !has_text(&o.stderr), "{args:?}: {}", stderr(&o));
+        for sub in ["data", "home", "tmp"] {
+            assert_eq!(home.files_with_the_text(sub), Vec::<String>::new(), "{args:?} left the question in {sub}");
+        }
+    }
+    // A model that is not there: the failure does not repeat what was asked.
+    let home = Home::new("ask-down");
+    std::fs::write(home.0.join("data/config.toml"), "[llm]\nprovider = \"ollama\"\nmodel = \"m\"\nbase_url = \"http://127.0.0.1:1\"\n").unwrap();
+    let (o, seen) = home.run(&["ask", "--stdin"], TEXT.as_bytes());
+    assert!(!o.status.success() && !seen.on_argv && !has_text(&o.stderr) && !has_text(&o.stdout), "{}", stderr(&o));
+}
+
+#[test]
+fn the_other_commands_show_nothing_either() {
+    let home = Home::new("others");
+    let quiet = |args: &[&str], input: &str| {
+        let (o, seen) = home.run(args, input.as_bytes());
+        assert!(seen.looks > 5 && !seen.on_argv && !seen.in_environ, "{args:?} showed the text");
+        assert!(!has_text(&o.stderr), "{args:?}: {}", stderr(&o));
+        o
+    };
+    home.run(&["remember", "--stdin"], TEXT.as_bytes());
+    for args in [&["neighbors", "--stdin", "--json"][..], &["--stdin", "neighbors", "--top-k", "3"]] {
+        assert!(has_text(&quiet(args, "plumkettle quay").stdout), "{args:?} did not find it");
+    }
+    let o = quiet(&["--stdin", "dispatch", "--json"], TEXT);
+    assert!(stderr(&o).contains("the topic on standard input"), "{}", stderr(&o));
+    // No request leaves: the flag after the query is wrong.
+    assert_eq!(quiet(&["--stdin", "research", "--limit", "x"], TEXT).status.code(), Some(2));
+    let o = quiet(&["inbox", "send", "peer", "say", "--stdin"], &serde_json::json!({ "text": TEXT }).to_string());
+    assert!(stderr(&o).contains("NATS connect failed"), "{}", stderr(&o));
+    assert_eq!(quiet(&["inbox", "send", "peer", "say", "--stdin"], TEXT).status.code(), Some(2));
+
+    // A stand-in kannaktopus says how it was started and what it was given.
+    let bin = home.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let topus = bin.join("kannaktopus");
+    std::fs::write(&topus, "#!/bin/sh\ntr '\\0' ' ' < /proc/$$/cmdline\nenv\necho; echo GIVEN\ncat\n").unwrap();
+    std::fs::set_permissions(&topus, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for (args, input) in [(&["--stdin", "orchestrate", "run"][..], TEXT), (&["orchestrate", "run", TEXT], "")] {
+        let mut c = home.command(args);
+        c.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        let (started, given) = out.split_once("GIVEN\n").expect(&out);
+        assert!(started.contains("run --stdin") && !has_text(started.as_bytes()), "{started}");
+        assert_eq!(given, TEXT);
+    }
+    // A command that takes no text this way says so and runs nothing.
+    let (o, _) = home.run(&["--stdin", "forget"], TEXT.as_bytes());
+    assert!(!has_text(&o.stderr) && !has_text(&o.stdout));
+    assert!(o.status.code() == Some(2) && stderr(&o).contains("takes no text"), "{}", stderr(&o));
 }
 
 /// A caller that is slow to send its text holds up nobody else's write.
