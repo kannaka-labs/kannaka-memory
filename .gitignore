@@ -13,7 +13,7 @@ CLAUDE.md
 
 # Local data files
 .kannaka/
-kannaka.hrm
+*.hrm
 
 # Sibling path-dependencies cloned locally for builds (not part of this repo)
 ../consciousness-core/
@@ -34,3 +34,7 @@ __pycache__/
 tools/corpus/out/
 *.corpus.jsonl
 *.manifest.json
+
+# Private data: never tracked
+/workspace/
+tools/*export*.json
