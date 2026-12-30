@@ -10,5 +10,12 @@
   "written_by": "an AI assistant (Claude Code)",
   "written_on": "2026-12-30",
   "written_after_release": false,
-  "sha256": "daf8fc6daf395a786c3d9a4fac41ac0a15f9216a0aef5fc0cce38dc5ea086205"
+  "sha256": "daf8fc6daf395a786c3d9a4fac41ac0a15f9216a0aef5fc0cce38dc5ea086205",
+  "read": {
+    "by": "Nick Flach",
+    "on": "2026-12-30",
+    "words": "yes to that exact text, take it to Kannaka",
+    "mark_written_by": "an AI assistant (Claude Code), from Nick's words as passed on by the AI assistant he was speaking with",
+    "sha256": "daf8fc6daf395a786c3d9a4fac41ac0a15f9216a0aef5fc0cce38dc5ea086205"
+  }
 }
