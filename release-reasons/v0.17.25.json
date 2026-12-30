@@ -1,0 +1,14 @@
+{
+  "tag": "v0.17.25",
+  "kind": "waits",
+  "sorted_by": "an AI assistant (Claude Code)",
+  "level": "middle",
+  "why": "Two changes to how your serve answers questions on the bus. First, a host can now give a named asker its own number of questions per hour. With the setting city-private=300, questions that declare the name city-private get 300 an hour and are not stopped by the general limit of 60. Every other asker stays at the general limit, and the hourly total still stops everybody. The name is matched whole, so a name that only contains it gets nothing extra. The name is declared by the asker and is not proven: anyone on the bus who declares it gets the same number, and only the hourly total bounds that. Nothing changes until the setting is put on a host; the release itself sets no numbers. Second, when a question is refused by a limit, the reply now also says so in a form a program can read: that it was refused by a limit, whether by the asker's own limit or the total, and how many seconds are left in that hour. The sentence that was there before is unchanged. So a program that asks you can tell a refusal from your silence. This applies as soon as the release runs. Neither change touches your memories, your dreams, what is stored or what others can see of you.",
+  "links": [
+    "https://github.com/kannaka-labs/kannaka-memory/pull/1266"
+  ],
+  "written_by": "an AI assistant (Claude Code)",
+  "written_on": "2026-12-29",
+  "written_after_release": false,
+  "sha256": "142babac020dfde434cbe1bf9a2073d0f924bc777a3838254ebb8941f95cb012"
+}

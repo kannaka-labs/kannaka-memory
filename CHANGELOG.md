@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.17.25] — 2026-12-29
+
+### A named asker can have its own hourly limit (#1266)
+
+`KANNAKA_SERVE_ASKS_PER_HOUR_FOR` gives listed `from` names their own number of asks per hour, for example `city-private=300`; more than one is separated by commas. Every other asker keeps `KANNAKA_SERVE_ASKS_PER_HOUR` (60 unless set), and `KANNAKA_SERVE_ASKS_PER_HOUR_TOTAL` (300 unless set) still stops everybody. Without the setting nothing changes.
+
+- The name is matched whole and as sent: `xcity-private`, `city-private2` and `City-Private` keep the common limit.
+- The name is declared by the asker and is not proven. Anyone on the bus who declares a listed name gets its number, so the hourly total is what bounds it.
+- An entry that is not `name=number` with a number above zero is ignored, and `swarm serve` names it in a WARNING line at startup. The rest of the list still counts.
+
+### A refusal by a limit can be read by a program (#1266)
+
+A reply refused by a limit keeps `from` and its `error` sentence, word for word, and adds `"refused": "limit"`, `"limited_by": "requester"` or `"total"`, and `"retry_after_secs"`, the seconds left in the hour that refused (1 to 3600). A client can tell a refusal from an answer and from silence without reading the sentence.
+
 ## [0.17.24] — 2026-12-29
 
 ### What she was told keeps its words through a dream (#1264)
