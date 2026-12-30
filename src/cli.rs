@@ -170,6 +170,8 @@ pub fn build_cli() -> Command {
             r#"Store a memory in the holographic medium — a wavefront with content-derived phase, amplitude, and frequency.
 
 FLAGS:
+  --stdin                read the text from standard input instead of the arguments, so it is
+                         never on the command line that other accounts on this host can list
   --category <CAT>       tag the memory (e.g. research, note, audio)
   --importance <N>       seed amplitude / salience
   --modality <MOD>       semantic | audio | visual | network | mixed
@@ -195,7 +197,9 @@ EXAMPLES:
         .subcommand(
             Command::new("recall")
                 .about("Resonance recall — bilateral search across both hemispheres")
-                .arg(Arg::new("query").help("Query text").num_args(1..).required(true))
+                .arg(Arg::new("query").help("Query text").num_args(1..).required_unless_present("stdin"))
+                .arg(Arg::new("stdin").long("stdin").action(ArgAction::SetTrue)
+                    .help("Read the query from standard input instead of the arguments (kept off the command line)"))
                 .arg(Arg::new("top-k").long("top-k").alias("limit").value_name("N")
                     .help("Number of results to return (default 5)"))
                 .arg(Arg::new("collective").long("collective").action(ArgAction::SetTrue)

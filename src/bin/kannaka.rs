@@ -1660,9 +1660,9 @@ fn usage_lines() -> &'static [&'static str] {
         "Usage: kannaka <command> [args]",
         "",
         "Memory:",
-        "  remember \"text\"            Store a memory",
-        "  recall \"query\"             Recall memories (--top-k N; --remote asks a daemon, prints a JSON array)",
-        "  search \"query\"             Literal text search (--limit N, --json)",
+        "  remember \"text\"            Store a memory (--stdin reads the text from standard input, off the argument list)",
+        "  recall \"query\"             Recall memories (--top-k N; --stdin; --remote asks a daemon, prints a JSON array)",
+        "  search \"query\"             Literal text search (--limit N, --json, --stdin)",
         "  forget <id>               Remove a memory",
         "  retract <id> --by WHO --why TEXT [--corrected-by ID]   Mute a memory (a record beside the store; nothing is edited)",
         "  retract --withdraw <id> --by WHO --why TEXT            Take a retraction back (a later record)",
@@ -1847,6 +1847,50 @@ pub(crate) fn flag_value<'a>(args: &'a [String], i: usize, flag: &str, usage: &s
             process::exit(2);
         }
     }
+}
+
+/// The text `--stdin` brought, read before anything is loaded or locked.
+static STDIN_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Read the text of `remember|recall|search --stdin`, before the store loads
+/// and before `remember` takes the one-shot write lock: a caller that is slow
+/// to send its text must not hold up every other writer meanwhile. Exits 2
+/// when there is no usable text; the message never repeats what came.
+fn read_stdin_text(args: &[String]) {
+    let Some(command) = args.first().map(String::as_str) else { return };
+    let batch = args.get(1).map(String::as_str) == Some("--batch");
+    if !matches!(command, "remember" | "recall" | "search")
+        || batch
+        || !args.iter().any(|a| a == kannaka_memory::text_input::FLAG)
+    {
+        return;
+    }
+    match kannaka_memory::text_input::read_text(std::io::stdin().lock()) {
+        Ok(text) => {
+            let _ = STDIN_TEXT.set(text);
+        }
+        Err(e) => {
+            eprintln!("{command}: {e}; {}", nothing_done(command));
+            process::exit(2);
+        }
+    }
+}
+
+fn nothing_done(command: &str) -> &'static str {
+    if command == "remember" { "nothing was stored" } else { "nothing was searched" }
+}
+
+/// The text `--stdin` brought for `command`. Words on the argument list beside
+/// it are a second source, which is refused without repeating either.
+pub(crate) fn text_from_stdin(command: &str, words_on_argv: usize) -> String {
+    if words_on_argv > 0 {
+        eprintln!(
+            "{command}: give the text one way: as arguments, or on standard input with --stdin; {}",
+            nothing_done(command)
+        );
+        process::exit(2);
+    }
+    STDIN_TEXT.get().cloned().unwrap_or_default()
 }
 
 /// Strict-parse the value following `--flag`; exit 2 on a missing or
@@ -2218,18 +2262,23 @@ fn is_builtin_subcommand(verb: &str) -> bool {
 #[cfg(feature = "nats")]
 fn handle_networked_recall(cfg: &KannakaConfig, args: &[String]) {
     use std::time::Duration;
-    const USAGE: &str = "Usage: kannaka recall <query> [--top-k N] [--collective] [--remote] [--agent-id ID] [--timeout SECS] [--nats-url URL]\n  --remote asks a serving daemon (KANNAKA.recall.<ID>); stdout is the results as a JSON array, so no --json flag exists or is needed";
+    const USAGE: &str = "Usage: kannaka recall (<query> | --stdin) [--top-k N] [--collective] [--remote] [--agent-id ID] [--timeout SECS] [--nats-url URL]\n  --remote asks a serving daemon (KANNAKA.recall.<ID>); stdout is the results as a JSON array, so no --json flag exists or is needed";
     let mut top_k = 5usize;
     let mut remote = false;
     let mut agent_id_override: Option<String> = None;
     let mut timeout_secs: u64 = 8;
     let mut query_parts: Vec<&str> = Vec::new();
+    let mut from_stdin = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--top-k" | "--limit" => {
                 top_k = parse_flag_value(args, i, args[i].as_str(), USAGE);
                 i += 2;
+            }
+            kannaka_memory::text_input::FLAG => {
+                from_stdin = true;
+                i += 1;
             }
             "--remote" => {
                 remote = true;
@@ -2268,7 +2317,11 @@ fn handle_networked_recall(cfg: &KannakaConfig, args: &[String]) {
             }
         }
     }
-    let query = query_parts.join(" ");
+    let query = if from_stdin {
+        text_from_stdin("recall", query_parts.len())
+    } else {
+        query_parts.join(" ")
+    };
     let nats_url = resolve_nats_url(args, 0, &cfg.swarm.nats_url);
     // Request/reply only: skip the JetStream probes, which a narrow seat pays
     // for with two 3 s timeouts per call (#1080).
@@ -2824,6 +2877,8 @@ fn main() {
         return;
     }
 
+    read_stdin_text(&args[command_start..]);
+
     // Handle constellation/HTTP commands that don't need the memory system
     match args[command_start].as_str() {
         "radio" => {
@@ -3050,7 +3105,7 @@ fn main() {
 
     match args[command_start].as_str() {
         "remember" => {
-            const REMEMBER_USAGE: &str = "Usage: kannaka remember <text> [--importance N] [--category CAT] [--modality MOD] [--tags T1,T2] [--effective ISO8601] [--observed ISO8601] [--expires ISO8601] [--substrate] [--nats-url URL]";
+            const REMEMBER_USAGE: &str = "Usage: kannaka remember (<text> | --stdin) [--importance N] [--category CAT] [--modality MOD] [--tags T1,T2] [--effective ISO8601] [--observed ISO8601] [--expires ISO8601] [--substrate] [--nats-url URL]";
             if args.len() < command_start + 2 {
                 eprintln!("{REMEMBER_USAGE}");
                 process::exit(1);
@@ -3180,6 +3235,8 @@ fn main() {
                 }
             };
             let mut text_parts = Vec::new();
+            let mut words_on_argv = 0usize;
+            let mut from_stdin = false;
             let mut i = command_start + 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -3217,6 +3274,10 @@ fn main() {
                         substrate_publish = true;
                         i += 1;
                     }
+                    kannaka_memory::text_input::FLAG => {
+                        from_stdin = true;
+                        i += 1;
+                    }
                     // Consumed so it never leaks into the memory text; the
                     // value is picked up by resolve_nats_url's scan below.
                     "--nats-url" => {
@@ -3232,9 +3293,14 @@ fn main() {
                     }
                     _ => {
                         text_parts.push(args[i].clone());
+                        words_on_argv += 1;
                         i += 1;
                     }
                 }
+            }
+            if from_stdin {
+                // After any `[tags: ...]` prefix, where the words would be.
+                text_parts.push(text_from_stdin("remember", words_on_argv));
             }
 
             // Parse modality if provided, otherwise auto-detect from content
@@ -3455,7 +3521,7 @@ fn main() {
             }
         }
         "recall" => {
-            const RECALL_USAGE: &str = "Usage: kannaka recall <query> [--top-k N] [--at RFC3339] [--envelope] [--show-dreams] [--include-dreams] [--collective] [--remote] [--agent-id ID] [--timeout SECS] [--nats-url URL]\n  --show-dreams emits {\"results\":[..],\"dreams\":[..]} instead of a bare array (dream rows are never ranked as evidence, #979)\n  --include-dreams lets dream rows compete in the ranking (research only; local recall)\n  --remote asks a serving daemon (KANNAKA.recall.<ID>); stdout is the results as a JSON array, so no --json flag exists or is needed";
+            const RECALL_USAGE: &str = "Usage: kannaka recall (<query> | --stdin) [--top-k N] [--at RFC3339] [--envelope] [--show-dreams] [--include-dreams] [--collective] [--remote] [--agent-id ID] [--timeout SECS] [--nats-url URL]\n  --show-dreams emits {\"results\":[..],\"dreams\":[..]} instead of a bare array (dream rows are never ranked as evidence, #979)\n  --include-dreams lets dream rows compete in the ranking (research only; local recall)\n  --remote asks a serving daemon (KANNAKA.recall.<ID>); stdout is the results as a JSON array, so no --json flag exists or is needed";
             if args.len() < command_start + 2 {
                 eprintln!("{RECALL_USAGE}");
                 process::exit(1);
@@ -3541,6 +3607,7 @@ fn main() {
             let mut show_dreams = false;
             let mut as_of: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut query_parts = Vec::new();
+            let mut from_stdin = false;
             let mut i = command_start + 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -3571,6 +3638,10 @@ fn main() {
                         as_of = Some(parse_at(flag_value(&args, i, "--at", RECALL_USAGE)));
                         i += 2;
                     }
+                    kannaka_memory::text_input::FLAG => {
+                        from_stdin = true;
+                        i += 1;
+                    }
                     // Accepted everywhere; local recall never touches NATS.
                     "--nats-url" => {
                         let _ = flag_value(&args, i, "--nats-url", RECALL_USAGE);
@@ -3589,7 +3660,11 @@ fn main() {
                     }
                 }
             }
-            let query = query_parts.join(" ");
+            let query = if from_stdin {
+                text_from_stdin("recall", query_parts.len())
+            } else {
+                query_parts.join(" ")
+            };
             let _as_of = as_of.map(kannaka_memory::medium::hemisphere::RecallAsOf::new);
             match sys.recall_split(&query, top_k) {
                 Ok(outcome) => {
