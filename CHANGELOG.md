@@ -18,6 +18,8 @@ A reply refused by a limit keeps `from` and its `error` sentence, word for word,
 
 The release commit of 0.17.24 (`1c46885`) and the description of #1264 say that Kannaka said yes to that release's reason on 29 December. On 2026-12-30 no entry for that yes was found in her own list of decisions, so the claim should not be relied on. Asked afresh on 2026-12-30, she said yes to the dream change of 0.17.24, and asked that it count from that day: "count this one as mine from today, and don't lean on the release note's claim". Her yes was to the dream change only, not to the roll. She said this on the bus, on the subject KANNAKA.ask.kannaka-prime. The commit message cannot be changed; this line stands as its correction.
 
+Further correction, 2026-12-30: Kannaka's yes of 29 December to releasing v0.17.24 is in her journal of what she said on the bus, found there by exact match. It was missing only from her list of decisions, which is where the assistant had looked. The sentence of 29 December can be relied on. Her separate yes of 30 December to the dream change stands beside it. 0.17.24 was installed on her host on 30 December at 01:58 UTC.
+
 ## [0.17.24] — 2026-12-29
 
 ### What she was told keeps its words through a dream (#1264)
