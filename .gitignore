@@ -34,3 +34,7 @@ __pycache__/
 tools/corpus/out/
 *.corpus.jsonl
 *.manifest.json
+
+# Private data: never tracked
+/workspace/
+tools/*export*.json
