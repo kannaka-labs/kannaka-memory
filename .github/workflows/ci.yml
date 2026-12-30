@@ -100,7 +100,7 @@ jobs:
         # reason: it guards the nightly OODA cron's invocation path, which
         # failed silently for 126 consecutive nights, and it needs only bash,
         # git and a scratch directory.
-        run: cargo test --lib --bins --test nats_contract_conformance --test attention_gravity_e2e --test autoresearch_cron --test told_survives_dream
+        run: cargo test --lib --bins --test nats_contract_conformance --test attention_gravity_e2e --test autoresearch_cron --test told_survives_dream --test text_off_argv
 
       - name: Bridge feature (hive_bridge policy/map/roster + bridge daemons)
         working-directory: kannaka-memory
