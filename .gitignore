@@ -13,7 +13,7 @@ CLAUDE.md
 
 # Local data files
 .kannaka/
-kannaka.hrm
+*.hrm
 
 # Sibling path-dependencies cloned locally for builds (not part of this repo)
 ../consciousness-core/
