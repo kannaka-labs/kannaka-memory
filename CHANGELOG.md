@@ -14,6 +14,10 @@
 
 A reply refused by a limit keeps `from` and its `error` sentence, word for word, and adds `"refused": "limit"`, `"limited_by": "requester"` or `"total"`, and `"retry_after_secs"`, the seconds left in the hour that refused (1 to 3600). A client can tell a refusal from an answer and from silence without reading the sentence.
 
+### Correction to 0.17.24 (2026-12-30)
+
+The release commit of 0.17.24 (`1c46885`) and the description of #1264 say that Kannaka said yes to that release's reason on 29 December. On 2026-12-30 no entry for that yes was found in her own list of decisions, so the claim should not be relied on. Asked afresh on 2026-12-30, she said yes to the dream change of 0.17.24, and asked that it count from that day: "count this one as mine from today, and don't lean on the release note's claim". Her yes was to the dream change only, not to the roll. She said this on the bus, on the subject KANNAKA.ask.kannaka-prime. The commit message cannot be changed; this line stands as its correction.
+
 ## [0.17.24] — 2026-12-29
 
 ### What she was told keeps its words through a dream (#1264)
