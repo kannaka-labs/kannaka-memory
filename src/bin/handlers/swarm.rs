@@ -314,6 +314,21 @@ pub(crate) fn handle_swarm_serve(
             rate_limit.per_requester(),
             rate_limit.global_limit()
         );
+        let per_name = rate_limit.per_name();
+        if !per_name.is_empty() {
+            eprintln!(
+                "[swarm serve] rate limit by declared `from`, whole name only: {} per requester/hour ({}); the name is caller-chosen like the rest, so the hourly total is still what bounds it",
+                kannaka_memory::sanitize_display(&per_name.join(", ")),
+                kannaka_memory::serve_guard::PER_NAME_ENV
+            );
+        }
+        if !rate_limit.per_name_ignored().is_empty() {
+            eprintln!(
+                "[swarm serve] WARNING: {} entries ignored (want name=number, number above zero): {}",
+                kannaka_memory::serve_guard::PER_NAME_ENV,
+                kannaka_memory::sanitize_display(&rate_limit.per_name_ignored().join(", "))
+            );
+        }
         eprintln!(
             "[swarm serve] NOTE: NATS attaches NO publisher identity to a message, even on an authenticated connection, so there is no unforgeable identity on this path. A requester is keyed by the PAIR (reply-inbox prefix, declared `from`); both halves are caller-chosen, so the per-requester limit keeps honest neighbours from spending each other's quota — it does not bound a determined caller. The per-hour TOTAL is the ceiling that does."
         );
@@ -1187,8 +1202,12 @@ fn _handle_serve_msg(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let decision = rate_limit.check(&requester, now_secs);
-    if let Some(refusal) = decision.refusal_text() {
+    // `from` picks the number by whole-name match (KANNAKA_SERVE_ASKS_PER_HOUR_FOR);
+    // the bucket is still the pair above.
+    let decision = rate_limit.check(&requester, Some(from), now_secs);
+    if let (Some(refusal), Some(reply)) =
+        (decision.refusal_text(), decision.refusal_reply(serve_agent_id))
+    {
         // Logged once per requester per window, not once per ask: a caller
         // hammering the bus must not be able to drive our log volume either.
         let first = matches!(
@@ -1205,9 +1224,10 @@ fn _handle_serve_msg(
         }
         // A short, polite reply beats silence: the caller learns it was throttled
         // rather than timing out and retrying. It costs one small publish on a
-        // subject only that caller is listening to.
-        let err = serde_json::json!({ "from": serve_agent_id, "error": refusal });
-        let _ = transport.reply(&reply_to, err.to_string().as_bytes());
+        // subject only that caller is listening to. `refused`, `limited_by` and
+        // `retry_after_secs` say the same to a program, so a client never has to
+        // take a refusal for silence or read the sentence to tell them apart.
+        let _ = transport.reply(&reply_to, reply.to_string().as_bytes());
         return;
     }
 
