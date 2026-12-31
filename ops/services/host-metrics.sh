@@ -49,9 +49,10 @@ JSON
 # outage, a revoked FLUX_TOKEN and a healthy run indistinguishable -- no
 # output, exit 0, nothing in the log -- on the one job whose silence means
 # everything it monitors (stale_crons included) goes unwatched as well.
-flux_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+# The token goes by standard input: a command line can be read by every program here.
+flux_code=$(printf 'Authorization: Bearer %s\n' "${FLUX_TOKEN:-}" | curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
   -X POST "${FLUX_URL:-https://api.flux-universe.com}/api/events" \
-  -H "Authorization: Bearer ${FLUX_TOKEN:-}" \
+  -H @- \
   -H "Content-Type: application/json" \
   -d "$payload" 2>/dev/null) || flux_code="000"
 
